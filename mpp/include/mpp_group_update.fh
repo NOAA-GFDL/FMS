@@ -18,12 +18,18 @@
 ! -*-f90-*-
 !> @addtogroup mpp_domains_mod
 !> @{
+
+!> Adds a new field to the group update structure for the specified field and domain to allow for domain
+!! updates for multiple fields.
+!!
+!! This routine is specific to "scalar" fields with one value per grid cell.
+!! For adding vector fields, see MPP_CREATE_GROUP_UPDATE_V_.
 subroutine MPP_CREATE_GROUP_UPDATE_(group, field, domain, flags, position, whalo, ehalo, shalo, nhalo, xdim, ydim)
   type(mpp_group_update_type), intent(inout) :: group
   MPP_TYPE_,        intent(inout), target :: field(..)
   type(domain2D),   intent(inout)        :: domain
-  integer,          intent(in), optional :: flags
-  integer,          intent(in), optional :: position
+  integer,          intent(in), optional :: flags !< Flags to modify the update behavior (eg. EAST, WEST, NORTH, SOUTH, EDGE_ONLY)
+  integer,          intent(in), optional :: position !< Position of the domains grid (eg. CENTER, NINETY, MINUS_NINETY)
   integer,          intent(in), optional :: whalo, ehalo, shalo, nhalo ! specify halo region to be updated.
   integer,          intent(in), optional :: xdim, ydim !< Domain-decomposed dimensions. If not specified, it is assumed
                                                        !! that the first two dimensions are x and y respectively.
@@ -75,16 +81,16 @@ subroutine MPP_CREATE_GROUP_UPDATE_(group, field, domain, flags, position, whalo
      update_nhalo = domain%nhalo
   end if
   update_position = CENTER
-  !--- when there is NINETY or MINUS_NINETY rotation for some contact, the salar data can not be on E or N-cell,
+  !--- when there is NINETY or MINUS_NINETY rotation for some contact, the scalar data can not be on E or N-cell,
   if(present(position)) then
      update_position = position
      if(domain%rotated_ninety .AND. ( position == EAST .OR. position == NORTH ) )  &
-          call mpp_error(FATAL, 'MPP_CREATE_GROUP_UPDATE_3D: hen there is NINETY or MINUS_NINETY rotation, ' // &
+          call mpp_error(FATAL, 'MPP_CREATE_GROUP_UPDATE_3D: when there is NINETY or MINUS_NINETY rotation, ' // &
           'can not use scalar version update_domain for data on E or N-cell' )
   end if
 
   if( domain%max_ntile_pe > 1 ) then
-     call mpp_error(FATAL,'MPP_CREATE_GROUP_UPDATE: do not support multiple tile per processor')
+     call mpp_error(FATAL,'MPP_CREATE_GROUP_UPDATE: does not support multiple tiles per processor')
   endif
 
   update_flags = XUPDATE+YUPDATE
@@ -163,7 +169,11 @@ subroutine MPP_CREATE_GROUP_UPDATE_(group, field, domain, flags, position, whalo
 
 end subroutine MPP_CREATE_GROUP_UPDATE_
 
-
+!> Adds a new vector field to the group update structure for the specified field and domain to allow for domain updates
+!! for multiple vector fields.
+!! This routine is specific to "vector" fields, which have components per grid cell.
+!!
+!! The vector field is represented by its components (fieldx, fieldy) corresponding to the x and y directions.
 subroutine MPP_CREATE_GROUP_UPDATE_V_( group, fieldx, fieldy, domain, flags, gridtype, &
                                           whalo, ehalo, shalo, nhalo, xdim, ydim)
   type(mpp_group_update_type), intent(inout) :: group
@@ -537,7 +547,7 @@ subroutine MPP_DO_GROUP_UPDATE_(group, domain, d_type, omp_offload)
 
 end subroutine MPP_DO_GROUP_UPDATE_
 
-
+!>  Starts a non-blocking group update for the specified group and domain.
 subroutine MPP_START_GROUP_UPDATE_(group, domain, d_type, reuse_buffer)
   type(mpp_group_update_type), intent(inout) :: group
   type(domain2D),              intent(inout) :: domain
