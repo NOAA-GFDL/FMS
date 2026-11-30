@@ -3932,7 +3932,7 @@ subroutine get_1_from_xgrid(d_addrs, x_addrs, xmap, isize, jsize, xsize, lsize)
   !--- unpack the buffer
   do l = 1, lsize
      call c_f_pointer(d_addrs(l), d, shape=[isize, jsize])
-     d = 0.0_r8_kind
+     d(:,:) = 0.0_r8_kind
   enddo
   !--- To bitwise reproduce old results, first copy the data onto its own pe.
 
@@ -4066,7 +4066,7 @@ subroutine get_1_from_xgrid_repro(d_addrs, x_addrs, xmap, xsize, lsize)
   do l = 1, lsize
      call c_f_pointer(d_addrs(l), tmpptr, shape=shape_d)
      d => tmpptr
-     d = 0
+     d(:) = 0
   enddo
 
   call mpp_sync_self(check=EVENT_RECV)
@@ -5231,7 +5231,7 @@ subroutine get_1_from_xgrid_ug(d_addrs, x_addrs, xmap, isize, xsize, lsize)
   !--- unpack the buffer
   do l = 1, lsize
      call c_f_pointer(d_addrs(l), d, shape=[isize])
-     d = 0.0_r8_kind
+     d(:) = 0.0_r8_kind
   enddo
   !--- To bitwise reproduce old results, first copy the data onto its own pe.
 
@@ -5360,7 +5360,7 @@ subroutine get_1_from_xgrid_ug_repro(d_addrs, x_addrs, xmap, xsize, lsize)
   do l = 1, lsize
      call c_f_pointer(d_addrs(l), tmpptr, shape=shape_d)
      d(xmap%grids(1)%ls_me:xmap%grids(1)%le_me) => tmpptr
-     d = 0
+     d(:) = 0
   enddo
 
   call mpp_sync_self(check=EVENT_RECV)
