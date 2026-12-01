@@ -4066,7 +4066,7 @@ subroutine get_1_from_xgrid_repro(d_addrs, x_addrs, xmap, xsize, lsize)
   do l = 1, lsize
      call c_f_pointer(d_addrs(l), tmpptr, shape=shape_d)
      d => tmpptr
-     d(:) = 0
+     d(:,:) = 0
   enddo
 
   call mpp_sync_self(check=EVENT_RECV)
