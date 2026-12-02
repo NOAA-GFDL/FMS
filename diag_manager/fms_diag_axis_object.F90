@@ -232,12 +232,22 @@ module fms_diag_axis_object_mod
     select type (axis_data)
     type is (real(kind=r8_kind))
       allocate(real(kind=r8_kind) :: this%axis_data(axis_length))
-      this%axis_data = axis_data
+      ! Copy through a concrete type: nvfortran's polymorphic intrinsic assignment (pgf90_poly_asn_i8) crashes
+      ! intermittently here.
+      select type (self_data => this%axis_data)
+      type is (real(kind=r8_kind))
+        self_data = axis_data
+      end select
       this%length = axis_length
       this%type_of_data = "double" !< This is what fms2_io expects in the register_field call
     type is (real(kind=r4_kind))
       allocate(real(kind=r4_kind) :: this%axis_data(axis_length))
-      this%axis_data = axis_data
+      ! Copy through a concrete type: nvfortran's polymorphic intrinsic assignment (pgf90_poly_asn_i8) crashes
+      ! intermittently here.
+      select type (self_data => this%axis_data)
+      type is (real(kind=r4_kind))
+        self_data = axis_data
+      end select
       this%length = axis_length
       this%type_of_data = "float" !< This is what fms2_io expects in the register_field call
     class default
