@@ -557,7 +557,7 @@ subroutine MPP_COMPLETE_DO_UPDATE_3D_V_(id_update, f_addrsx, f_addrsy, domain, u
   MPP_TYPE_ :: recv_buffer(size(mpp_domains_stack_nonblock(:)))
   pointer( ptr, recv_buffer )
 
-  integer :: i, j, k, l, is, ie, js, je, n, ke_sum, l_size, m
+  integer :: i, j, k, l, is, ie, js, je, isd, ied, jsd, jed, n, ke_sum, l_size, m
   integer :: pos, nlist, msgsize, buffer_pos
   integer :: ind_x, ind_y, nrecv, nsend
   integer :: ind_recv_x(update_x%nrecv+update_y%nrecv), ind_recv_y(update_x%nrecv+update_y%nrecv)
@@ -802,8 +802,12 @@ subroutine MPP_COMPLETE_DO_UPDATE_3D_V_(id_update, f_addrsx, f_addrsy, domain, u
         end if
      end if
   else if( BTEST(domain%fold,SOUTH) .AND. (.NOT.BTEST(flags,SCALAR_BIT)) )then      ! ---southern boundary fold
+     isd = domain%x(1)%compute%begin - update_x%whalo
+     ied = domain%x(1)%compute%end + update_x%ehalo
+     jsd = domain%y(1)%compute%begin - update_y%shalo
+     jed = domain%y(1)%compute%end + update_y%nhalo
      j = domain%y(1)%global%begin+shift-1
-     if( domain%y(1)%domain_data%begin.LE.j .AND. j.LE.domain%y(1)%domain_data%end+shift )then !fold is within domain
+     if( jsd.LE.j .AND. j.LE.jed+shift )then !fold is within requested domain
         midpoint = (domain%x(1)%global%end-domain%x(1)%global%begin+1)/2
         !poles set to 0: BGRID only
         if( gridtype.EQ.BGRID_NE )then
@@ -811,7 +815,7 @@ subroutine MPP_COMPLETE_DO_UPDATE_3D_V_(id_update, f_addrsx, f_addrsy, domain, u
            is = domain%x(1)%global%begin; ie = domain%x(1)%global%end+shift
            if( .NOT. domain%symmetry ) is = is - 1
            do i = is ,ie, midpoint
-              if( domain%x(1)%domain_data%begin.LE.i .AND. i.LE. domain%x(1)%domain_data%end+shift )then
+              if( isd.LE.i .AND. i.LE.ied+shift )then
                  do l=1,l_size
                     ptr_fieldx = f_addrsx(l, 1)
                     ptr_fieldy = f_addrsy(l, 1)
@@ -828,20 +832,20 @@ subroutine MPP_COMPLETE_DO_UPDATE_3D_V_(id_update, f_addrsx, f_addrsy, domain, u
         ! other half may have the wrong sign
         !off west edge, when update north or west direction
         j = domain%y(1)%global%begin+shift-1
-        if ( recv(3) .OR. recv(5) ) then
+        if ( recv(4) ) then
            select case(gridtype)
            case(BGRID_NE)
               is = domain%x(1)%global%begin
               if( .NOT. domain%symmetry ) is = is - 1
-              if( is.GT.domain%x(1)%domain_data%begin )then
-                 if( 2*is-domain%x(1)%domain_data%begin.GT.domain%x(1)%domain_data%end+shift ) &
+              if( is.GT.isd )then
+                 if( 2*is-isd.GT.domain%x(1)%domain_data%end+shift ) &
                       call mpp_error( FATAL, &
                                      &  'MPP_COMPLETE_DO_UPDATE_V: folded-south BGRID_NE west edge ubound error.' )
                  do l=1,l_size
                     ptr_fieldx = f_addrsx(l, 1)
                     ptr_fieldy = f_addrsy(l, 1)
                     do k = 1,ke_list(l,tMe)
-                       do i = domain%x(1)%domain_data%begin,is-1
+                       do i = isd,is-1
                           fieldx(i,j,k) = fieldx(2*is-i,j,k)
                           fieldy(i,j,k) = fieldy(2*is-i,j,k)
                        end do
@@ -850,14 +854,14 @@ subroutine MPP_COMPLETE_DO_UPDATE_3D_V_(id_update, f_addrsx, f_addrsy, domain, u
               end if
            case(CGRID_NE)
               is = domain%x(1)%global%begin
-              if( is.GT.domain%x(1)%domain_data%begin )then
-                 if( 2*is-domain%x(1)%domain_data%begin-1.GT.domain%x(1)%domain_data%end ) &
+              if( is.GT.isd )then
+                 if( 2*is-isd-1.GT.domain%x(1)%domain_data%end ) &
                       call mpp_error( FATAL, &
                                      &  'MPP_COMPLETE_DO_UPDATE_V: folded-south CGRID_NE west edge ubound error.' )
                  do l=1,l_size
                     ptr_fieldy = f_addrsy(l, 1)
                     do k = 1,ke_list(l,tMe)
-                       do i = domain%x(1)%domain_data%begin,is-1
+                       do i = isd,is-1
                           fieldy(i,j,k) = fieldy(2*is-i-1,j,k)
                        end do
                     end do
@@ -868,8 +872,8 @@ subroutine MPP_COMPLETE_DO_UPDATE_3D_V_(id_update, f_addrsx, f_addrsy, domain, u
 
         !off east edge
         is = domain%x(1)%global%end
-        if(domain%x(1)%cyclic .AND. is.LT.domain%x(1)%domain_data%end )then
-           ie = domain%x(1)%domain_data%end
+        if(domain%x(1)%cyclic .AND. is.LT.ied .AND. recv(2))then
+           ie = ied
            is = is + 1
            select case(gridtype)
            case(BGRID_NE)
@@ -898,8 +902,12 @@ subroutine MPP_COMPLETE_DO_UPDATE_3D_V_(id_update, f_addrsx, f_addrsy, domain, u
         end if
      end if
   else if( BTEST(domain%fold,WEST) .AND. (.NOT.BTEST(flags,SCALAR_BIT)) )then      ! ---eastern boundary fold
+     isd = domain%x(1)%compute%begin - update_x%whalo
+     ied = domain%x(1)%compute%end + update_x%ehalo
+     jsd = domain%y(1)%compute%begin - update_y%shalo
+     jed = domain%y(1)%compute%end + update_y%nhalo
      i = domain%x(1)%global%begin+shift-1
-     if( domain%x(1)%domain_data%begin.LE.i .AND. i.LE.domain%x(1)%domain_data%end+shift )then !fold is within domain
+     if( isd.LE.i .AND. i.LE.ied+shift )then !fold is within requested domain
         midpoint = (domain%y(1)%global%end-domain%y(1)%global%begin+1)/2
         !poles set to 0: BGRID only
         if( gridtype.EQ.BGRID_NE )then
@@ -907,7 +915,7 @@ subroutine MPP_COMPLETE_DO_UPDATE_3D_V_(id_update, f_addrsx, f_addrsy, domain, u
            js = domain%y(1)%global%begin; je = domain%y(1)%global%end+shift
            if( .NOT. domain%symmetry ) js = js - 1
            do j = js ,je, midpoint
-              if( domain%y(1)%domain_data%begin.LE.j .AND. j.LE. domain%y(1)%domain_data%end+shift )then
+              if( jsd.LE.j .AND. j.LE.jed+shift )then
                  do l=1,l_size
                     ptr_fieldx = f_addrsx(l, 1)
                     ptr_fieldy = f_addrsy(l, 1)
@@ -924,21 +932,20 @@ subroutine MPP_COMPLETE_DO_UPDATE_3D_V_(id_update, f_addrsx, f_addrsy, domain, u
         ! other half may have the wrong sign
         !off south edge, when update south or west direction
         i = domain%x(1)%global%begin+shift-1
-        if ( recv(3) .OR. recv(5) ) then
+        if ( recv(4) ) then
            select case(gridtype)
            case(BGRID_NE)
               js = domain%y(1)%global%begin
               if( .NOT. domain%symmetry ) js = js - 1
-              if( js.GT.domain%y(1)%domain_data%begin )then
-
-                 if( 2*js-domain%y(1)%domain_data%begin.GT.domain%y(1)%domain_data%end+shift ) &
+              if( js.GT.jsd )then
+                 if( 2*js-jsd.GT.domain%y(1)%domain_data%end+shift ) &
                       call mpp_error( FATAL, &
                                      &  'MPP_COMPLETE_DO__UPDATE_V: folded-west BGRID_NE west edge ubound error.' )
                  do l=1,l_size
                     ptr_fieldx = f_addrsx(l, 1)
                     ptr_fieldy = f_addrsy(l, 1)
                     do k = 1,ke_list(l,tMe)
-                       do j = domain%y(1)%domain_data%begin,js-1
+                       do j = jsd,js-1
                           fieldx(i,j,k) = fieldx(i,2*js-j,k)
                           fieldy(i,j,k) = fieldy(i,2*js-j,k)
                        end do
@@ -947,14 +954,14 @@ subroutine MPP_COMPLETE_DO_UPDATE_3D_V_(id_update, f_addrsx, f_addrsy, domain, u
               end if
            case(CGRID_NE)
               js = domain%y(1)%global%begin
-              if( js.GT.domain%y(1)%domain_data%begin )then
-                 if( 2*js-domain%y(1)%domain_data%begin-1.GT.domain%y(1)%domain_data%end ) &
+              if( js.GT.jsd )then
+                 if( 2*js-jsd-1.GT.domain%y(1)%domain_data%end ) &
                       call mpp_error( FATAL, &
                                      &  'MPP_COMPLETE_DO__UPDATE_V: folded-west CGRID_NE west edge ubound error.' )
                  do l=1,l_size
                     ptr_fieldx = f_addrsx(l, 1)
                     do k = 1,ke_list(l,tMe)
-                       do j = domain%y(1)%domain_data%begin,js-1
+                       do j = jsd,js-1
                           fieldx(i,j,k) = fieldx(i, 2*js-j-1,k)
                        end do
                     end do
@@ -965,8 +972,8 @@ subroutine MPP_COMPLETE_DO_UPDATE_3D_V_(id_update, f_addrsx, f_addrsy, domain, u
 
         !off north edge
         js = domain%y(1)%global%end
-        if(domain%y(1)%cyclic .AND. js.LT.domain%y(1)%domain_data%end )then
-           je = domain%y(1)%domain_data%end
+        if(domain%y(1)%cyclic .AND. js.LT.jed .AND. recv(6))then
+           je = jed
            js = js + 1
            select case(gridtype)
            case(BGRID_NE)
@@ -995,8 +1002,12 @@ subroutine MPP_COMPLETE_DO_UPDATE_3D_V_(id_update, f_addrsx, f_addrsy, domain, u
         end if
      end if
   else if( BTEST(domain%fold,EAST) .AND. (.NOT.BTEST(flags,SCALAR_BIT)) )then      ! ---eastern boundary fold
+     isd = domain%x(1)%compute%begin - update_x%whalo
+     ied = domain%x(1)%compute%end + update_x%ehalo
+     jsd = domain%y(1)%compute%begin - update_y%shalo
+     jed = domain%y(1)%compute%end + update_y%nhalo
      i = domain%x(1)%global%end+shift
-     if( domain%x(1)%domain_data%begin.LE.i .AND. i.LE.domain%x(1)%domain_data%end+shift )then !fold is within domain
+     if( isd.LE.i .AND. i.LE.ied+shift )then !fold is within requested domain
         midpoint = (domain%y(1)%global%end-domain%y(1)%global%begin+1)/2
         !poles set to 0: BGRID only
         if( gridtype.EQ.BGRID_NE )then
@@ -1004,7 +1015,7 @@ subroutine MPP_COMPLETE_DO_UPDATE_3D_V_(id_update, f_addrsx, f_addrsy, domain, u
            js = domain%y(1)%global%begin; je = domain%y(1)%global%end+shift
            if( .NOT. domain%symmetry ) js = js - 1
            do j = js ,je, midpoint
-              if( domain%y(1)%domain_data%begin.LE.j .AND. j.LE. domain%y(1)%domain_data%end+shift )then
+              if( jsd.LE.j .AND. j.LE.jed+shift )then
                  do l=1,l_size
                     ptr_fieldx = f_addrsx(l, 1)
                     ptr_fieldy = f_addrsy(l, 1)
@@ -1021,21 +1032,20 @@ subroutine MPP_COMPLETE_DO_UPDATE_3D_V_(id_update, f_addrsx, f_addrsy, domain, u
         ! other half may have the wrong sign
         !off south edge, when update south or west direction
         i = domain%x(1)%global%end+shift
-        if ( recv(3) .OR. recv(1) ) then
+        if ( recv(2) ) then
            select case(gridtype)
            case(BGRID_NE)
               js = domain%y(1)%global%begin
               if( .NOT. domain%symmetry ) js = js - 1
-              if( js.GT.domain%y(1)%domain_data%begin )then
-
-                 if( 2*js-domain%y(1)%domain_data%begin.GT.domain%y(1)%domain_data%end+shift ) &
+              if( js.GT.jsd )then
+                 if( 2*js-jsd.GT.domain%y(1)%domain_data%end+shift ) &
                       call mpp_error( FATAL, &
                                      &  'MPP_COMPLETE_DO__UPDATE_V: folded-east BGRID_NE west edge ubound error.' )
                  do l=1,l_size
                     ptr_fieldx = f_addrsx(l, 1)
                     ptr_fieldy = f_addrsy(l, 1)
                     do k = 1,ke_list(l,tMe)
-                       do j = domain%y(1)%domain_data%begin,js-1
+                       do j = jsd,js-1
                           fieldx(i,j,k) = fieldx(i,2*js-j,k)
                           fieldy(i,j,k) = fieldy(i,2*js-j,k)
                        end do
@@ -1044,14 +1054,14 @@ subroutine MPP_COMPLETE_DO_UPDATE_3D_V_(id_update, f_addrsx, f_addrsy, domain, u
               end if
            case(CGRID_NE)
               js = domain%y(1)%global%begin
-              if( js.GT.domain%y(1)%domain_data%begin )then
-                 if( 2*js-domain%y(1)%domain_data%begin-1.GT.domain%y(1)%domain_data%end ) &
+              if( js.GT.jsd )then
+                 if( 2*js-jsd-1.GT.domain%y(1)%domain_data%end ) &
                       call mpp_error( FATAL, &
                                      &  'MPP_COMPLETE_DO__UPDATE_V: folded-east CGRID_NE west edge ubound error.' )
                  do l=1,l_size
                     ptr_fieldx = f_addrsx(l, 1)
                     do k = 1,ke_list(l,tMe)
-                       do j = domain%y(1)%domain_data%begin,js-1
+                       do j = jsd,js-1
                           fieldx(i,j,k) = fieldx(i, 2*js-j-1,k)
                        end do
                     end do
@@ -1062,8 +1072,8 @@ subroutine MPP_COMPLETE_DO_UPDATE_3D_V_(id_update, f_addrsx, f_addrsy, domain, u
 
         !off north edge
         js = domain%y(1)%global%end
-        if(domain%y(1)%cyclic .AND. js.LT.domain%y(1)%domain_data%end )then
-           je = domain%y(1)%domain_data%end
+        if(domain%y(1)%cyclic .AND. js.LT.jed .AND. recv(8))then
+           je = jed
            js = js + 1
            select case(gridtype)
            case(BGRID_NE)

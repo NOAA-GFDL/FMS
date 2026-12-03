@@ -815,44 +815,47 @@ subroutine GROUP_FOLD_CORRECTION_(group, domain, use_device_ptr)
   type(domain2D), intent(in) :: domain
   logical, intent(in) :: use_device_ptr
 
-  integer :: shift, fold_line, fold_dir, tangent_dir, normal_field
+  integer :: shift, fold_line, normal_field, lower_corner, upper_corner
   integer :: first, last, lower, upper, normal_lower, normal_upper
   integer :: pole, midpoint, threshold, offset, last_point
-  logical :: transpose_axes, correct_lower
+  logical :: transpose_axes, correct_lower_x, correct_lower_y
+  logical :: correct_upper_x, correct_upper_y
 
-  if(group%gridtype /= BGRID_NE .AND. group%gridtype /= CGRID_NE) return
+  if(group%gridtype /= BGRID_NE .AND. group%gridtype /= CGRID_NE .AND. group%gridtype /= DGRID_NE) return
   shift = 0
   if(domain%symmetry) shift = 1
   transpose_axes = .NOT. BTEST(domain%fold,SOUTH)
 
   if(transpose_axes) then
-    fold_dir = 1
     fold_line = domain%x(1)%global%end+shift
     if(BTEST(domain%fold,WEST)) then
-      fold_dir = 5
       fold_line = domain%x(1)%global%begin+shift-1
+      lower_corner = 4
+      upper_corner = 6
+    else
+      lower_corner = 2
+      upper_corner = 8
     endif
-    tangent_dir = 3
     normal_field = FIELD_X
+    if(group%gridtype == DGRID_NE) normal_field = FIELD_Y
     first = domain%y(1)%global%begin
     last = domain%y(1)%global%end
     lower = domain%y(1)%compute%begin-group%shalo_v
     upper = domain%y(1)%compute%end+group%nhalo_v
     normal_lower = domain%x(1)%compute%begin-group%whalo_v
     normal_upper = domain%x(1)%compute%end+group%ehalo_v+shift
-    correct_lower = group%recv_x(fold_dir) .OR. group%recv_x(tangent_dir)
   else
-    fold_dir = 3
     fold_line = domain%y(1)%global%begin+shift-1
-    tangent_dir = 5
+    lower_corner = 4
+    upper_corner = 2
     normal_field = FIELD_Y
+    if(group%gridtype == DGRID_NE) normal_field = FIELD_X
     first = domain%x(1)%global%begin
     last = domain%x(1)%global%end
     lower = domain%x(1)%compute%begin-group%whalo_v
     upper = domain%x(1)%compute%end+group%ehalo_v
     normal_lower = domain%y(1)%compute%begin-group%shalo_v
     normal_upper = domain%y(1)%compute%end+group%nhalo_v+shift
-    correct_lower = group%recv_y(fold_dir) .OR. group%recv_y(tangent_dir)
   endif
   if(fold_line < normal_lower .OR. fold_line > normal_upper) return
 
@@ -878,13 +881,19 @@ subroutine GROUP_FOLD_CORRECTION_(group, domain, use_device_ptr)
     offset = 2*threshold
     last_point = upper+shift
   endif
-  if(correct_lower .AND. lower < threshold) then
+  correct_lower_x = group%recv_x(lower_corner)
+  correct_lower_y = group%recv_y(lower_corner)
+  if(lower < threshold .AND. (correct_lower_x .OR. correct_lower_y)) then
     if(offset-lower > last_point) call mpp_error(FATAL, &
          'MPP_GROUP_UPDATE: folded boundary reflection exceeds the tangential data domain')
     if(group%gridtype == BGRID_NE) then
-      call FLIP_I_(group, FIELD_X, fold_line, lower, threshold-1, offset, use_device_ptr, transpose_axes)
-      call FLIP_I_(group, FIELD_Y, fold_line, lower, threshold-1, offset, use_device_ptr, transpose_axes)
-    else
+      if(correct_lower_x) &
+        call FLIP_I_(group, FIELD_X, fold_line, lower, threshold-1, offset, use_device_ptr, transpose_axes)
+      if(correct_lower_y) &
+        call FLIP_I_(group, FIELD_Y, fold_line, lower, threshold-1, offset, use_device_ptr, transpose_axes)
+    else if(normal_field == FIELD_X .AND. correct_lower_x) then
+      call FLIP_I_(group, normal_field, fold_line, lower, threshold-1, offset, use_device_ptr, transpose_axes)
+    else if(normal_field == FIELD_Y .AND. correct_lower_y) then
       call FLIP_I_(group, normal_field, fold_line, lower, threshold-1, offset, use_device_ptr, transpose_axes)
     endif
   endif
@@ -893,9 +902,15 @@ subroutine GROUP_FOLD_CORRECTION_(group, domain, use_device_ptr)
     threshold = last+1
     if(group%gridtype == BGRID_NE) then
       threshold = threshold+shift
-      call NEGATE_HALO_(group, FIELD_X, fold_line, threshold, last_point, use_device_ptr, transpose_axes)
-      call NEGATE_HALO_(group, FIELD_Y, fold_line, threshold, last_point, use_device_ptr, transpose_axes)
-    else
+      correct_upper_x = group%recv_x(upper_corner)
+      correct_upper_y = group%recv_y(upper_corner)
+      if(correct_upper_x) &
+        call NEGATE_HALO_(group, FIELD_X, fold_line, threshold, last_point, use_device_ptr, transpose_axes)
+      if(correct_upper_y) &
+        call NEGATE_HALO_(group, FIELD_Y, fold_line, threshold, last_point, use_device_ptr, transpose_axes)
+    else if(normal_field == FIELD_X .AND. group%recv_x(upper_corner)) then
+      call NEGATE_HALO_(group, normal_field, fold_line, threshold, last_point, use_device_ptr, transpose_axes)
+    else if(normal_field == FIELD_Y .AND. group%recv_y(upper_corner)) then
       call NEGATE_HALO_(group, normal_field, fold_line, threshold, last_point, use_device_ptr, transpose_axes)
     endif
   endif

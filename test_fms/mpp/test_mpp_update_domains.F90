@@ -25,6 +25,7 @@ program test_mpp_update_domains
   use test_mpp_update_domains_real, only : test_subset_update_r8, test_subset_update_r4
   use test_mpp_update_domains_real, only : test_fold_overlap_widths
   use test_mpp_update_domains_real, only : test_fold_group_updates
+  use test_mpp_update_domains_real, only : test_fold_group_directional_updates
   use test_mpp_update_domains_real, only : test_lower_fold_faces
   use test_mpp_update_domains_real, only : test_negative_fold_origins
   use test_mpp_update_domains_real, only : test_lower_fold_vector_faces
@@ -84,6 +85,7 @@ program test_mpp_update_domains
   call test_negative_fold_origins()
   call test_lower_fold_vector_faces()
   call test_fold_group_updates()
+  call test_fold_group_directional_updates()
   if (mpp_pe() == mpp_root_pe()) &
     print *, '--------------------> Calling integer test_halo_update <-------------------'
   !> @note mpp_update_domains vector interfaces are not defined for integer data types
