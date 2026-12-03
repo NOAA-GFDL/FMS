@@ -4897,6 +4897,8 @@ END FUNCTION register_static_field
     INTEGER :: stdlog_unit, stdout_unit
     integer :: j
     CHARACTER(len=256) :: err_msg_local
+!$  INTEGER :: default_device !< OpenMP default device number
+!$  INTEGER :: num_devices    !< Number of OpenMP devices
 
     NAMELIST /diag_manager_nml/ append_pelist_name, mix_snapshot_average_fields, max_output_fields, &
          & max_input_fields, max_axes, do_diag_field_log, write_bytes_in_file, debug_diag_manager,&
@@ -4919,8 +4921,9 @@ END FUNCTION register_static_field
 
     ! Posts with on_device=.true. update the buffers on the device only if OpenMP target regions run on one, that
     ! is, if the default device is not the host. Without OpenMP, these lines are comments.
-!$  device_posts = omp_get_default_device() >= 0 .AND. &
-!$     & omp_get_default_device() < omp_get_num_devices()
+!$  default_device = omp_get_default_device()
+!$  num_devices = omp_get_num_devices()
+!$  device_posts = default_device >= 0 .AND. default_device < num_devices
 !$  CALL omp_init_lock(diag_send_lock)
 
     ! Determine pack_size from how many bytes a real value has (how compiled)
