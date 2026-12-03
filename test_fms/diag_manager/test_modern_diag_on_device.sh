@@ -289,6 +289,42 @@ test_expect_failure "modern device post of unmasked data with a missing value" '
   (cd device_miss && mpirun -n 1 ../../test_diag_on_device)
 '
 
+# Posts that a post from the device does not support (they are buffered) are fatal with on_device, and work from the
+# host. neg_case NAME 'program namelist settings' ['host output that means there is nothing to check']. Without an
+# OpenMP device on_device is ignored, and there is nothing to check.
+neg_case () {
+  for mode in host device; do
+    d=neg_$1_$mode
+    rm -rf $d ; mkdir $d
+    printf "title: test_modern_diag_on_device\nbase_date: 2 1 1 0 0 0\ndiag_files:\n" > $d/diag_table.yaml
+    printf -- "- file_name: neg_mean\n  time_units: hours\n  unlimdim: time\n  freq: 6 hours\n  varlist:\n" \
+      >> $d/diag_table.yaml
+    for fk in f4:r4 t2:r8; do
+      printf "  - module: test_mod\n    var_name: ${fk%%:*}\n    reduction: average\n    kind: ${fk#*:}\n" \
+        >> $d/diag_table.yaml
+    done
+    if test $mode = device ; then dev=.true. ; else dev=.false. ; fi
+    printf "&test_diag_on_device_nml\n on_device = $dev\n f4_missing = .false.\n $2\n/\n" > $d/input.nml
+    printf "&diag_manager_nml\n use_modern_diag = .true.\n/\n" >> $d/input.nml
+  done
+  (cd neg_$1_host && mpirun -n 1 ../../test_diag_on_device > out.txt 2>&1) || return 1
+  if grep -q "OpenMP devices: 0" neg_$1_host/out.txt ; then return 0 ; fi
+  if test -n "$3" && grep -q "$3" neg_$1_host/out.txt ; then return 0 ; fi
+  if (cd neg_$1_device && mpirun -n 1 ../../test_diag_on_device > out.txt 2>&1) ; then return 1 ; fi
+  grep -q "A post from the device cannot be buffered" neg_$1_device/out.txt
+}
+
+test_expect_success "modern posts from OpenMP threads are fatal on the device" '
+  export OMP_DYNAMIC=false
+  neg_case threads "post_threads = .true." "threads in the region: 1"
+'
+test_expect_success "modern posts in blocks are fatal on the device" '
+  neg_case blocks "post_block = .true."
+'
+test_expect_success "modern posts with multiple_send_data are fatal on the device" '
+  neg_case multiple "multiple_send = .true."
+'
+
 export OMP_TARGET_OFFLOAD=disabled
 test_expect_success "modern send_data from the host, target regions on the host" '
   (cd host_nodev && mpirun -n 1 ../../test_diag_on_device)
