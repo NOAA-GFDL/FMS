@@ -64,6 +64,7 @@ type :: fmsDiagOutputBuffer_type
   integer               :: unlmited_dimension !< Unlimited dimension index of the last write for this output buffer
   type(time_type)       :: time               !< The last time the data was received
   type(time_type)       :: next_output        !< The next time to output the data
+  logical               :: mask_variant = .false. !< .True. if the mask changes over time, so weight_sum is an array
   logical               :: on_device = .false.   !< .True. if buffer is on the OpenMP device, because the field is
                                                  !! posted from the device
   logical               :: host_current = .true. !< .True. if the host copy of buffer holds the latest values
@@ -200,6 +201,7 @@ subroutine allocate_buffer(this, buff_type, ndim, buff_sizes, mask_variant, fiel
            "The buff_type value passed to allocate a buffer is not a r8, r4, i8, or i4" // &
            "for field:" // field_name, FATAL)
   end select
+  this%mask_variant = mask_variant
   if (mask_variant) then
     allocate(this%weight_sum(buff_sizes(1),buff_sizes(2),buff_sizes(3),buff_sizes(4)))
   else
@@ -917,6 +919,8 @@ function diag_reduction_done_wrapper(this, reduction_method, missing_value, has_
                             mask_variant, this%diurnal_sample_size)
   end select
   this%weight_sum = 0.0_r8_kind
+  !< The weights of a mask_variant buffer on the device are reset there
+  if (this%on_device .and. this%mask_variant) call weight_update_device(this%weight_sum)
 
 end function
 
@@ -1067,6 +1071,9 @@ subroutine map_to_device(this)
     call mpp_error(FATAL, "map_to_device: the buffer of "//this%get_buffer_name()//&
                           " must be real(r4_kind) or real(r8_kind)")
   end select
+  !< The weights are an array that the device updates only if the mask changes over time; the other weights are
+  !! updated on the host
+  if (this%mask_variant) call weight_enter_device(this%weight_sum)
   this%on_device = .true.
   this%host_current = .true.
 end subroutine map_to_device
@@ -1084,6 +1091,7 @@ subroutine device_to_host(this)
   type is (real(kind=r4_kind))
     call buffer_update_host_r4(buff)
   end select
+  if (this%mask_variant) call weight_update_host(this%weight_sum)
   this%host_current = .true.
 end subroutine device_to_host
 
@@ -1098,6 +1106,7 @@ subroutine delete_device(this)
   type is (real(kind=r4_kind))
     call buffer_delete_device_r4(buff)
   end select
+  if (this%mask_variant) call weight_delete_device(this%weight_sum)
   this%on_device = .false.
   this%host_current = .true.
 end subroutine delete_device
@@ -1141,4 +1150,30 @@ subroutine buffer_delete_device_r4(buff)
 end subroutine buffer_delete_device_r4
 
 #endif
+
+!> @brief Maps the weights of a buffer with a mask that changes over time to the device (a plain dummy keeps
+!! derived-type components out of the map clauses).
+subroutine weight_enter_device(weight_sum)
+  real(kind=r8_kind), intent(inout) :: weight_sum(:,:,:,:) !< The weights
+  !$omp target enter data map(to: weight_sum)
+end subroutine weight_enter_device
+
+!> @brief Copies the weights of a buffer back from the device.
+subroutine weight_update_host(weight_sum)
+  real(kind=r8_kind), intent(inout) :: weight_sum(:,:,:,:) !< The weights
+  !$omp target update from(weight_sum)
+end subroutine weight_update_host
+
+!> @brief Copies the weights of a buffer to the device.
+subroutine weight_update_device(weight_sum)
+  real(kind=r8_kind), intent(inout) :: weight_sum(:,:,:,:) !< The weights
+  !$omp target update to(weight_sum)
+end subroutine weight_update_device
+
+!> @brief Deletes the device copy of the weights of a buffer.
+subroutine weight_delete_device(weight_sum)
+  real(kind=r8_kind), intent(inout) :: weight_sum(:,:,:,:) !< The weights
+  !$omp target exit data map(delete: weight_sum)
+end subroutine weight_delete_device
+
 end module fms_diag_output_buffer_mod

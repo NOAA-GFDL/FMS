@@ -21,9 +21,10 @@
 # Checks that send_data with on_device=.true. gives the same output as posting the same data from
 # the host, for the modern (yaml) diag_manager, and that unmasked time-average data containing the
 # missing value fail in both paths, for time means, sums, rms, powers, diurnal means, maxima, minima and
-# instantaneous values. Some of the fields are only on the host, so that send_data has to copy them to the
-# device. Without an OpenMP device both runs use the host. It also checks that on_device is ignored when
-# OpenMP target regions run on the host (OMP_TARGET_OFFLOAD=disabled).
+# instantaneous values, also of fields with a mask that changes with time. Some of the fields are only on
+# the host, so that send_data has to copy them to the device. Without an OpenMP device both runs use the
+# host. It also checks that on_device is ignored when OpenMP target regions run on the host
+# (OMP_TARGET_OFFLOAD=disabled).
 
 # Set common test settings.
 . ../test-lib.sh
@@ -202,6 +203,12 @@ add_file dev_rms rms "$fields"
 add_file dev_pow pow3 "$fields"
 add_file dev_diur diurnal4 "$fields"
 
+# Fields with a mask that changes with time (mask_variant), which have a weight for every point
+fields="v3:r8 v2:r4"
+for red in average sum rms pow3 diurnal4 max min none; do
+  add_file dev_v$red $red "$fields"
+done
+
 for mode in host device host_miss device_miss host_nodev device_nodev; do
   rm -rf $mode ; mkdir $mode
   cp diag_table.yaml $mode/
@@ -223,7 +230,7 @@ test_expect_success "modern device and host output are identical" '
     cmp $f device/$(basename $f) || exit 1
     n=$((n+1))
   done
-  test $n -ge 8
+  test $n -ge 16
 '
 test_expect_failure "modern host post of unmasked data with a missing value" '
   (cd host_miss && mpirun -n 1 ../../test_diag_on_device)
@@ -246,7 +253,7 @@ test_expect_success "modern output with on_device ignored is identical to host o
     cmp $f device_nodev/$(basename $f) || exit 1
     n=$((n+1))
   done
-  test $n -ge 8
+  test $n -ge 16
 '
 fi
 test_done

@@ -695,11 +695,9 @@ CALL MPP_ERROR(FATAL,"You can not use the modern diag manager without compiling 
   if (this%FMS_diag_fields(diag_field_id)%get_multiple_send_data()) &
     buffer_the_data = .true.
 
-  !< Posts from the device cover unbuffered posts of every reduction, without mask_variant
+  !< Posts from the device cover unbuffered posts of every reduction
   if (dev .and. buffer_the_data) call mpp_error(FATAL, "A post from the device cannot be buffered (posts from "//&
     "OpenMP threads, in blocks, or with multiple_send_data are not supported)."//trim(field_info))
-  if (dev .and. this%FMS_diag_fields(diag_field_id)%is_mask_variant()) call mpp_error(FATAL, &
-    "A post from the device cannot be mask_variant."//trim(field_info))
 
   !If this is true, buffer data
   main_if: if (buffer_the_data) then

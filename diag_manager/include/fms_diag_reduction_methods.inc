@@ -295,7 +295,8 @@ subroutine DO_TIME_SUM_UPDATE_(data_out, weight_sum, data_in, mask, is_masked, m
   if (is_masked) then
     if (mask_variant) then
       ! Mask changes over time so the weight is an array
-      call sum_mask_variant(data_out, data_in, weight_sum, bounds_in, bounds_out, mask, diurnal, weight_scale, pow)
+      call sum_mask_variant(data_out, data_in, weight_sum, bounds_in, bounds_out, mask, diurnal, weight_scale, pow, &
+        on_device)
     else
       call sum_mask(data_out, data_in, weight_sum, bounds_in, bounds_out, mask, diurnal, &
         missing_value, weight_scale, pow, on_device)
@@ -390,7 +391,8 @@ subroutine SUM_MASK_(data_out, data_in, weight_sum, bounds_in, bounds_out, mask,
   endif
 end subroutine SUM_MASK_
 
-subroutine SUM_MASK_VARIANT_(data_out, data_in, weight_sum, bounds_in, bounds_out, mask, diurnal, weight_scale, pow)
+subroutine SUM_MASK_VARIANT_(data_out, data_in, weight_sum, bounds_in, bounds_out, mask, diurnal, weight_scale, pow, &
+  on_device)
   real(FMS_TRM_KIND_),       intent(inout) :: data_out(:,:,:,:,:) !< output data
   real(FMS_TRM_KIND_),       intent(in)    :: data_in(:,:,:,:)    !< data to update the buffer with
   real(r8_kind),             intent(inout) :: weight_sum(:,:,:,:) !< Sum of weights from the output buffer object
@@ -404,6 +406,8 @@ subroutine SUM_MASK_VARIANT_(data_out, data_in, weight_sum, bounds_in, bounds_ou
   real(FMS_TRM_KIND_),       intent(in)    :: weight_scale        !< weight scale to use
   integer ,optional,         intent(in)    :: pow                 !< Used for pow(er) reduction,
                                                                   !! calculates field_data^pow before adding to buffer
+  logical, optional,         intent(in)    :: on_device           !< If true, the data, the weights and the buffer are
+                                                                  !! on the OpenMP device and the update is done there
 
   integer :: is_in, ie_in, js_in, je_in, ks_in, ke_in       !< Starting and ending indices of each dimention for
                                                             !! the input buffer
@@ -411,7 +415,12 @@ subroutine SUM_MASK_VARIANT_(data_out, data_in, weight_sum, bounds_in, bounds_ou
                                                             !! the output buffer
   integer :: pow_loc !> local copy of optional pow value (set if using pow reduction)
   integer :: i, j, k, l !< For looping
+  integer :: nl         !< Size of the fourth dimension
+  logical :: dev        !< .True. if the update is done on the device
 
+  dev = .false.
+  if (present(on_device)) dev = on_device
+  nl = size(data_out, 4)
   is_out = bounds_out%get_imin()
   ie_out = bounds_out%get_imax()
   js_out = bounds_out%get_jmin()
@@ -427,34 +436,41 @@ subroutine SUM_MASK_VARIANT_(data_out, data_in, weight_sum, bounds_in, bounds_ou
   ke_in = bounds_in%get_kmax()
 
   if (present(pow)) then
-    do k = 0, ke_out - ks_out
-      do j = 0, je_out - js_out
-        do i = 0, ie_out - is_out
-          where (mask(is_in + i, js_in + j, ks_in + k, :))
-            data_out(is_out + i, js_out + j, ks_out + k, :, diurnal) =           &
-                   data_out(is_out + i, js_out + j, ks_out + k, :, diurnal)  &
-                 + (data_in(is_in +i, js_in + j, ks_in + k, :) * weight_scale) ** pow
+    pow_loc = pow
+    !$omp target teams loop collapse(4) if(dev)
+    do l = 1, nl
+      do k = 0, ke_out - ks_out
+        do j = 0, je_out - js_out
+          do i = 0, ie_out - is_out
+            if (mask(is_in + i, js_in + j, ks_in + k, l)) then
+              data_out(is_out + i, js_out + j, ks_out + k, l, diurnal) =           &
+                     data_out(is_out + i, js_out + j, ks_out + k, l, diurnal)  &
+                   + (data_in(is_in +i, js_in + j, ks_in + k, l) * weight_scale) ** pow_loc
 
-            !Increase the weight sum for the grid point that was not masked
-            weight_sum(is_out + i, js_out + j, ks_out + k, :) = &
-              weight_sum(is_out + i, js_out + j, ks_out + k, :) + weight_scale
-          endwhere
+              !Increase the weight sum for the grid point that was not masked
+              weight_sum(is_out + i, js_out + j, ks_out + k, l) = &
+                weight_sum(is_out + i, js_out + j, ks_out + k, l) + weight_scale
+            endif
+          enddo
         enddo
       enddo
     enddo
   else
-    do k = 0, ke_out - ks_out
-      do j = 0, je_out - js_out
-        do i = 0, ie_out - is_out
-          where (mask(is_in + i, js_in + j, ks_in + k, :))
-            data_out(is_out + i, js_out + j, ks_out + k, :, diurnal) =           &
-                   data_out(is_out + i, js_out + j, ks_out + k, :, diurnal)  &
-                 + (data_in(is_in +i, js_in + j, ks_in + k, :) * weight_scale)
+    !$omp target teams loop collapse(4) if(dev)
+    do l = 1, nl
+      do k = 0, ke_out - ks_out
+        do j = 0, je_out - js_out
+          do i = 0, ie_out - is_out
+            if (mask(is_in + i, js_in + j, ks_in + k, l)) then
+              data_out(is_out + i, js_out + j, ks_out + k, l, diurnal) =           &
+                     data_out(is_out + i, js_out + j, ks_out + k, l, diurnal)  &
+                   + (data_in(is_in +i, js_in + j, ks_in + k, l) * weight_scale)
 
-            !Increase the weight sum for the grid point that was not masked
-            weight_sum(is_out + i, js_out + j, ks_out + k, :) = &
-              weight_sum(is_out + i, js_out + j, ks_out + k, :) + weight_scale
-          endwhere
+              !Increase the weight sum for the grid point that was not masked
+              weight_sum(is_out + i, js_out + j, ks_out + k, l) = &
+                weight_sum(is_out + i, js_out + j, ks_out + k, l) + weight_scale
+            endif
+          enddo
         enddo
       enddo
     enddo
