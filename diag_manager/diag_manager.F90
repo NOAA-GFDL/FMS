@@ -2334,7 +2334,7 @@ END FUNCTION register_static_field
        ! The buffers of a field posted from the device live on the device: its first post copies the buffer there,
        ! and from then on the device copy holds the current values. count_0d stays on the host.
        IF ( dev_post ) THEN
-          reason = device_post_unsupported(diag_field_id, out_num, numthreads, active_omp_level)
+          reason = device_post_unsupported(numthreads, active_omp_level)
           IF ( LEN_TRIM(reason) > 0 ) CALL error_mesg('diag_manager_mod::send_data', 'module/output_field '//&
                & TRIM(input_fields(diag_field_id)%module_name)//'/'//TRIM(output_fields(out_num)%output_name)//&
                & ' cannot be posted from the device: '//TRIM(reason), FATAL)
@@ -4052,9 +4052,7 @@ END FUNCTION register_static_field
   !! Posts from the device cover time averages (also rms, pow and diurnal), sums, maxima and minima and
   !! instantaneous values over the full field, a region or a reduced k range, with an rmask or a logical mask (with
   !! or without a missing value, also one that changes with time) and with a valid range, from one thread.
-  FUNCTION device_post_unsupported(diag_field_id, out_num, numthreads, active_omp_level) RESULT(reason)
-    INTEGER, INTENT(in) :: diag_field_id    !< The input field
-    INTEGER, INTENT(in) :: out_num          !< One of its output fields
+  FUNCTION device_post_unsupported(numthreads, active_omp_level) RESULT(reason)
     INTEGER, INTENT(in) :: numthreads       !< Number of OpenMP threads of the caller
     INTEGER, INTENT(in) :: active_omp_level !< OpenMP nesting level of the caller
     CHARACTER(len=128) :: reason            !< Why the field cannot be updated, or ''
