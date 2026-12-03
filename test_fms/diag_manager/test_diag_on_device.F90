@@ -171,7 +171,7 @@ program test_diag_on_device
   hmask3(isc+3:isc+6, jsc+2:jsc+4, :) = 0.0_r8_kind
   hmask2(:,:) = hmask3(:,:,1)
   lmask3(:,:,:) = hmask3(:,:,:) > 0.5_r8_kind
-  lmask3(isc+20:isc+22, jsc+10:jsc+12, 2) = .false.
+  lmask3(isc+16:isc+18, jsc+10:jsc+12, 2) = .false.
   lmask2(:,:) = lmask3(:,:,1)
 
   !$omp target enter data map(to: mask3, mask2)

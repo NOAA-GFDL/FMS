@@ -94,12 +94,14 @@ _EOF
 
 # Sums, rms, powers and diurnal means of all kinds of fields (the diurnal ones have 4 samples a day). l3 has
 # values equal to the missing value under its mask, whose cube does not fit the r4 output.
+# The output names of these fields are longer than their names (t3_out): init_output_field reads the last 3
+# characters of the output name of a field with a "sum" method, out of bounds if it has less than 3.
 all_fields="t3 u3 t2 u2 f4 h3 h2 l3 l2"
 for spec in dev_sum:sum:"$all_fields" dev_rms:rms:"$all_fields" dev_pow:pow3:"t3 u3 t2 u2 f4 h3 h2 l2" \
             dev_diur:diurnal4:"$all_fields"; do
   file=${spec%%:*} ; rest=${spec#*:} ; method=${rest%%:*} ; fields=${rest#*:}
   for f in $fields; do
-    echo "\"test_mod\", \"$f\", \"$f\", \"$file\", \"all\", \"$method\", \"none\", 2" >> diag_table
+    echo "\"test_mod\", \"$f\", \"${f}_out\", \"$file\", \"all\", \"$method\", \"none\", 2" >> diag_table
   done
 done
 
@@ -109,7 +111,7 @@ for spec in dev_mean:.true. dev_inst:.false. dev_max:'"max"' dev_min:'"min"' dev
             dev_pow:'"pow3"' dev_diur:'"diurnal4"'; do
   file=${spec%%:*} ; method=${spec#*:}
   for f in g3 g2 w3 w2 v3 v2; do
-    echo "\"test_mod\", \"$f\", \"$f\", \"$file\", \"all\", $method, \"none\", 2" >> diag_table
+    echo "\"test_mod\", \"$f\", \"${f}_out\", \"$file\", \"all\", $method, \"none\", 2" >> diag_table
   done
 done
 
@@ -124,7 +126,7 @@ for reg in "reg:5 25 5 20 -1 -1:t3 u3 f4 h3 l3 w3 t2 u2 h2 l2 w2" "rz:10 30 3 12
     else echo "\"$file\", 6, \"hours\", 1, \"hours\", \"time\"" >> diag_table ; fi
     for f in $fields; do
       if test $kind = pow && test $f = l3 ; then continue ; fi
-      echo "\"test_mod\", \"$f\", \"$f\", \"$file\", \"all\", $method, \"$region\", 2" >> diag_table
+      echo "\"test_mod\", \"$f\", \"${f}_out\", \"$file\", \"all\", $method, \"$region\", 2" >> diag_table
     done
   done
 done
