@@ -238,6 +238,12 @@ subroutine MPP_CREATE_GROUP_UPDATE_V_( group, fieldx, fieldy, domain, flags, gri
         update_flags = update_flags + XUPDATE+YUPDATE   !default with SCALAR_PAIR
   end if
 
+  if((update_gridtype == DGRID_NE .OR. update_gridtype == DGRID_SW) .AND. .NOT.BTEST(update_flags,SCALAR_BIT)) then
+    if(BTEST(domain%fold,SOUTH) .OR. BTEST(domain%fold,EAST) .OR. BTEST(domain%fold,WEST)) &
+      call mpp_error(FATAL, &
+           'MPP_CREATE_GROUP_UPDATE_V: D-grid group updates on south/east/west folds are not supported')
+  endif
+
   group%nvector = group%nvector + 1
   nvector = group%nvector
   if( nvector > MAX_DOMAIN_FIELDS)then
@@ -525,8 +531,8 @@ subroutine MPP_DO_GROUP_UPDATE_(group, domain, d_type, omp_offload)
         end if
      end if
   else if( BTEST(domain%fold,SOUTH) .OR. BTEST(domain%fold,WEST) .OR. BTEST(domain%fold,EAST) ) then
-     call mpp_error(FATAL, "MPP_DO_GROUP_UPDATE: this interface does not support folded_south, " // &
-          "folded_west of folded_east, contact developer")
+     if(nvector > 0 .AND. .NOT.BTEST(flags_v,SCALAR_BIT)) &
+          call GROUP_FOLD_CORRECTION_(group, domain, use_device_ptr)
   endif
 
   if(nsend>0) then
@@ -742,8 +748,8 @@ subroutine MPP_COMPLETE_GROUP_UPDATE_(group, domain, d_type)
         end if
      end if
   else if( BTEST(domain%fold,SOUTH) .OR. BTEST(domain%fold,WEST) .OR. BTEST(domain%fold,EAST) ) then
-     call mpp_error(FATAL, "MPP_COMPLETE_GROUP_UPDATE: this interface does not support folded_south, " // &
-          "folded_west of folded_east, contact developer")
+     if(nvector > 0 .AND. .NOT.BTEST(flags_v,SCALAR_BIT)) &
+          call GROUP_FOLD_CORRECTION_(group, domain, use_device_ptr)
   endif
 
   if(nsend>0) then
@@ -809,6 +815,111 @@ subroutine MPP_RESET_GROUP_UPDATE_FIELD_V_(group, fieldx, fieldy)
   group%addrs_x(group%reset_index_v) = c_loc(fieldx)
   group%addrs_y(group%reset_index_v) = c_loc(fieldy)
 end subroutine MPP_RESET_GROUP_UPDATE_FIELD_V_
+
+subroutine GROUP_FOLD_CORRECTION_(group, domain, use_device_ptr)
+  type(mpp_group_update_type), intent(in), target :: group
+  type(domain2D), intent(in) :: domain
+  logical, intent(in) :: use_device_ptr
+
+  integer :: shift, fold_line, normal_field, tangent_shift
+  integer :: first, last, lower, upper, normal_lower, normal_upper
+  integer :: pole, midpoint, threshold, offset, last_point
+  logical :: transpose_axes, correct_lower_x, correct_lower_y
+  logical :: correct_upper_x, correct_upper_y
+
+  if(group%gridtype /= BGRID_NE .AND. group%gridtype /= CGRID_NE) return
+  shift = 0
+  if(domain%symmetry) shift = 1
+  tangent_shift = 0
+  if(group%gridtype == BGRID_NE) tangent_shift = shift
+  transpose_axes = .NOT. BTEST(domain%fold,SOUTH)
+
+  if(transpose_axes) then
+    fold_line = domain%x(1)%global%end+shift
+    if(BTEST(domain%fold,WEST)) then
+      fold_line = domain%x(1)%global%begin+shift-1
+    endif
+    normal_field = FIELD_X
+    first = domain%y(1)%global%begin
+    last = domain%y(1)%global%end
+    lower = domain%y(1)%compute%begin-group%shalo_v
+    upper = domain%y(1)%compute%end+group%nhalo_v
+    normal_lower = domain%x(1)%compute%begin-group%whalo_v
+    normal_upper = domain%x(1)%compute%end+group%ehalo_v+shift
+    correct_lower_x = fold_point_is_updated(domain, fold_line, lower, shift, tangent_shift, group%recv_x)
+    correct_lower_y = fold_point_is_updated(domain, fold_line, lower, shift, tangent_shift, group%recv_y)
+    correct_upper_x = fold_point_is_updated(domain, fold_line, upper+tangent_shift, shift, tangent_shift, group%recv_x)
+    correct_upper_y = fold_point_is_updated(domain, fold_line, upper+tangent_shift, shift, tangent_shift, group%recv_y)
+  else
+    fold_line = domain%y(1)%global%begin+shift-1
+    normal_field = FIELD_Y
+    first = domain%x(1)%global%begin
+    last = domain%x(1)%global%end
+    lower = domain%x(1)%compute%begin-group%whalo_v
+    upper = domain%x(1)%compute%end+group%ehalo_v
+    normal_lower = domain%y(1)%compute%begin-group%shalo_v
+    normal_upper = domain%y(1)%compute%end+group%nhalo_v+shift
+    correct_lower_x = fold_point_is_updated(domain, lower, fold_line, tangent_shift, shift, group%recv_x)
+    correct_lower_y = fold_point_is_updated(domain, lower, fold_line, tangent_shift, shift, group%recv_y)
+    correct_upper_x = fold_point_is_updated(domain, upper+tangent_shift, fold_line, tangent_shift, shift, group%recv_x)
+    correct_upper_y = fold_point_is_updated(domain, upper+tangent_shift, fold_line, tangent_shift, shift, group%recv_y)
+  endif
+  if(fold_line < normal_lower .OR. fold_line > normal_upper) return
+
+  if(group%gridtype == BGRID_NE) then
+    midpoint = (last-first+1)/2
+    do pole = first-1+shift,last+shift,midpoint
+      if(pole < lower .OR. pole > upper+shift) cycle
+      if(transpose_axes) then
+        if(.NOT.fold_point_is_updated(domain, fold_line, pole, shift, shift, group%recv_x)) cycle
+        call SET_ZERO_(group, FIELD_X, fold_line, pole, use_device_ptr)
+        call SET_ZERO_(group, FIELD_Y, fold_line, pole, use_device_ptr)
+      else
+        if(.NOT.fold_point_is_updated(domain, pole, fold_line, shift, shift, group%recv_x)) cycle
+        call SET_ZERO_(group, FIELD_X, pole, fold_line, use_device_ptr)
+        call SET_ZERO_(group, FIELD_Y, pole, fold_line, use_device_ptr)
+      endif
+    enddo
+  endif
+
+  threshold = first
+  offset = 2*first-1
+  last_point = upper
+  if(group%gridtype == BGRID_NE) then
+    threshold = first-1+shift
+    offset = 2*threshold
+    last_point = upper+shift
+  endif
+  if(lower < threshold .AND. (correct_lower_x .OR. correct_lower_y)) then
+    if(offset-lower > last_point) call mpp_error(FATAL, &
+         'MPP_GROUP_UPDATE: folded boundary reflection exceeds the tangential data domain')
+    if(group%gridtype == BGRID_NE) then
+      if(correct_lower_x) &
+        call FLIP_I_(group, FIELD_X, fold_line, lower, threshold-1, offset, use_device_ptr, transpose_axes)
+      if(correct_lower_y) &
+        call FLIP_I_(group, FIELD_Y, fold_line, lower, threshold-1, offset, use_device_ptr, transpose_axes)
+    else if(normal_field == FIELD_X .AND. correct_lower_x) then
+      call FLIP_I_(group, normal_field, fold_line, lower, threshold-1, offset, use_device_ptr, transpose_axes)
+    else if(normal_field == FIELD_Y .AND. correct_lower_y) then
+      call FLIP_I_(group, normal_field, fold_line, lower, threshold-1, offset, use_device_ptr, transpose_axes)
+    endif
+  endif
+
+  if(last < upper) then
+    threshold = last+1
+    if(group%gridtype == BGRID_NE) then
+      threshold = threshold+shift
+      if(correct_upper_x) &
+        call NEGATE_HALO_(group, FIELD_X, fold_line, threshold, last_point, use_device_ptr, transpose_axes)
+      if(correct_upper_y) &
+        call NEGATE_HALO_(group, FIELD_Y, fold_line, threshold, last_point, use_device_ptr, transpose_axes)
+    else if(normal_field == FIELD_X .AND. correct_upper_x) then
+      call NEGATE_HALO_(group, normal_field, fold_line, threshold, last_point, use_device_ptr, transpose_axes)
+    else if(normal_field == FIELD_Y .AND. correct_upper_y) then
+      call NEGATE_HALO_(group, normal_field, fold_line, threshold, last_point, use_device_ptr, transpose_axes)
+    endif
+  endif
+end subroutine GROUP_FOLD_CORRECTION_
 
 subroutine SET_ZERO_  (group, field_type, i0, j0, use_device_ptr)
   type(mpp_group_update_type), intent(in), target :: group
@@ -923,12 +1034,13 @@ subroutine SET_ZERO_  (group, field_type, i0, j0, use_device_ptr)
   enddo
 end subroutine SET_ZERO_
 
-subroutine NEGATE_HALO_  (group, field_type, j0, is, ie, use_device_ptr)
+subroutine NEGATE_HALO_  (group, field_type, j0, is, ie, use_device_ptr, transpose_axes)
   type(mpp_group_update_type), intent(in), target :: group
   integer, intent(in) :: field_type !< FIELD_S, FIELD_X, or FIELD_Y
   integer, intent(in) :: j0 !< j point to negate
   integer, intent(in) :: is, ie !< range of i indices to negate
   logical, intent(in) :: use_device_ptr
+  logical, intent(in), optional :: transpose_axes
 
   integer, allocatable, dimension(:) :: lb, ub
   MPP_TYPE_, pointer :: field2d(:,:)
@@ -938,10 +1050,17 @@ subroutine NEGATE_HALO_  (group, field_type, j0, is, ie, use_device_ptr)
   integer :: nd !< Number of dimensions
   integer :: ix, iy !< Indices of the domain-decomposed dimensions
   integer :: l, i1, i2, i3, i4
-  integer :: is0, js0
+  integer :: is0, js0, swap
+  logical :: transpose
 
   ix = group%ix_v
   iy = group%iy_v
+  transpose = .false.
+  if(present(transpose_axes)) transpose = transpose_axes
+  if(transpose) then
+    ix = group%iy_v
+    iy = group%ix_v
+  endif
 
   nd = size(group%shape_x) ! Assume that dimensions of x and y fields must agree
   allocate (lb(nd), ub(nd))
@@ -978,6 +1097,9 @@ subroutine NEGATE_HALO_  (group, field_type, j0, is, ie, use_device_ptr)
         end select
     end select
 
+    if(transpose) then
+      swap = is0; is0 = js0; js0 = swap
+    endif
     lb(ix) = is - is0 + 1
     ub(ix) = ie - is0 + 1
 
@@ -1036,13 +1158,14 @@ subroutine NEGATE_HALO_  (group, field_type, j0, is, ie, use_device_ptr)
   enddo
 end subroutine NEGATE_HALO_
 
-subroutine FLIP_I_  (group, field_type, j0, is, ie, offset, use_device_ptr)
+subroutine FLIP_I_  (group, field_type, j0, is, ie, offset, use_device_ptr, transpose_axes)
   type(mpp_group_update_type), intent(in), target :: group
   integer, intent(in) :: field_type !< FIELD_S, FIELD_X, or FIELD_Y
   integer, intent(in) :: j0 !< j point to negate
   integer, intent(in) :: is, ie !< range of i indices to negate
   integer, intent(in) :: offset !< Offset when flipping the i axis
   logical, intent(in) :: use_device_ptr
+  logical, intent(in), optional :: transpose_axes
 
   integer, allocatable, dimension(:) :: lb, ub
   MPP_TYPE_, pointer :: field2d(:,:)
@@ -1052,12 +1175,19 @@ subroutine FLIP_I_  (group, field_type, j0, is, ie, offset, use_device_ptr)
   integer :: nd !< Number of dimensions
   integer :: ix, iy !< Indices of the domain-decomposed dimensions
   integer :: l, i1, i2, i3, i4
-  integer :: is0, js0, offset1
+  integer :: is0, js0, offset1, swap
+  logical :: transpose
 
   integer :: src(4)
 
   ix = group%ix_v
   iy = group%iy_v
+  transpose = .false.
+  if(present(transpose_axes)) transpose = transpose_axes
+  if(transpose) then
+    ix = group%iy_v
+    iy = group%ix_v
+  endif
 
   nd = size(group%shape_x) ! Assume that dimensions of x and y fields must agree
   allocate (lb(nd), ub(nd))
@@ -1094,6 +1224,9 @@ subroutine FLIP_I_  (group, field_type, j0, is, ie, offset, use_device_ptr)
         end select
     end select
 
+    if(transpose) then
+      swap = is0; is0 = js0; js0 = swap
+    endif
     lb(ix) = is - is0 + 1
     ub(ix) = ie - is0 + 1
 
