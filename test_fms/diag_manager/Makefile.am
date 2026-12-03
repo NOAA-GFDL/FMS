@@ -124,3 +124,7 @@ endif
 TESTS_ENVIRONMENT = ncdump_skip=${ncdump_skip} parallel_skip=${parallel_skip} parser_skip=${parser_skip}
 CLEANFILES = *.yaml input.nml *.nc *.out diag_table* *-files/* *.dpi *.spi *.dyn *.spl *.mod
 
+# Some tests run in sub-directories of their *-files directory, which CLEANFILES does not remove
+clean-local:
+	-rm -rf *-files/*
+
