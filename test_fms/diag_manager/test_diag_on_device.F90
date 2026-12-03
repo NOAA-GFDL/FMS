@@ -23,7 +23,8 @@
 !! test_diag_on_device.sh runs both and checks that the output files are identical. The fields cover
 !! 3-d and 2-d data with halos, an r4 field without halos, rmask (including one passed through a
 !! pointer whose lower bound is 0), values equal to the missing value, fields without a missing value,
-!! weighted time means, time maxima and minima, instantaneous values, and a static field. Four more fields are
+!! weighted time means, time maxima and minima, sums, rms, powers, diurnal means, instantaneous values, and a
+!! static field. Four more fields are
 !! computed and kept on the host only, with host-only masks (an rmask or a logical mask, 2-d and 3-d). They are
 !! posted with the same on_device, so that send_data has to copy them to the device for the post.
 program test_diag_on_device

@@ -3606,10 +3606,17 @@ END FUNCTION register_static_field
                       END IF
                    END IF
                 END IF
-                WHERE ( mask(f1:f2,f3:f4,ks:ke) ) &
-                     & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) = &
-                     &  output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) + &
-                     &  field_out(f1:f2,f3:f4,ks:ke)
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k=ks, ke
+                   DO j=js, je
+                      DO i=is, ie
+                         IF ( mask(i-is+1+hi,j-js+1+hj,k) ) &
+                              & buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) + field_out(i-is+1+hi,j-js+1+hj,k)
+                      END DO
+                   END DO
+                END DO
+                END ASSOCIATE
              END IF
           ELSE
              IF ( need_compute ) THEN
@@ -3646,9 +3653,16 @@ END FUNCTION register_static_field
                       END IF
                    END IF
                 END IF
-                output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) = &
-                &    output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) + &
-                &    field_out(f1:f2,f3:f4,ks:ke)
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k=ks, ke
+                   DO j=js, je
+                      DO i=is, ie
+                         buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) + field_out(i-is+1+hi,j-js+1+hj,k)
+                      END DO
+                   END DO
+                END DO
+                END ASSOCIATE
              END IF
           END IF
           output_fields(out_num)%count_0d(sample) = 1
@@ -3859,8 +3873,8 @@ END FUNCTION register_static_field
   END FUNCTION diag_send_data
 
   !> @brief Why an output field cannot be updated from a send_data post from the OpenMP device, or '' if it can.
-  !! Posts from the device cover time averages, time maxima and minima and instantaneous values over the full
-  !! field, with an rmask or a logical mask and missing value, from one thread.
+  !! Posts from the device cover time averages (also rms, pow and diurnal), sums, maxima and minima and
+  !! instantaneous values over the full field, with an rmask or a logical mask and missing value, from one thread.
   FUNCTION device_post_unsupported(diag_field_id, out_num, mask_present, numthreads, active_omp_level) &
        & RESULT(reason)
     INTEGER, INTENT(in) :: diag_field_id    !< The input field
@@ -3880,10 +3894,6 @@ END FUNCTION register_static_field
        & reason = 'a mask on a field without a missing value is not supported'
     IF ( output_fields(out_num)%local_output ) reason = 'regional output is not supported'
     IF ( output_fields(out_num)%reduced_k_range ) reason = 'output on a reduced k range is not supported'
-    IF ( output_fields(out_num)%time_sum .OR. output_fields(out_num)%time_rms ) &
-       & reason = 'time sum and rms are not supported'
-    IF ( output_fields(out_num)%pow_value /= 1 ) reason = 'pow output is not supported'
-    IF ( output_fields(out_num)%n_diurnal_samples /= 1 ) reason = 'diurnal samples are not supported'
   END FUNCTION device_post_unsupported
 
   !> Create an OpenMP device copy of a temporary of send_data, without copying its values. It wraps the
