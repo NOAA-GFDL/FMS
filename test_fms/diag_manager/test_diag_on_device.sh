@@ -28,6 +28,21 @@
 # Set common test settings.
 . ../test-lib.sh
 
+# Compares two output files. The files of a regional output have the data of their sub region axes from
+# memory that write_axis_meta_data does not set (the values vary from run to run, with the host's too), so
+# for these the comparison leaves the data of those axes out. The others are compared byte by byte.
+same_nc () {
+  case $1 in
+    *_reg_*|*_rz_*|*_zb_*)
+      for f in "$1" "$2"; do
+        ncdump -p 9,17 "$f" | awk '/^ [a-z_0-9]*_sub[0-9]+ = / {skip=1} skip {if ($0 ~ /;[ ]*$/) skip=0; next} {print}' \
+          > "$(dirname "$f")/dump_$(basename "$f")" || return 1
+      done
+      cmp "$(dirname "$1")/dump_$(basename "$1")" "$(dirname "$2")/dump_$(basename "$2")" ;;
+    *) cmp "$1" "$2" ;;
+  esac
+}
+
 output_dir
 
 cat <<_EOF > diag_table
@@ -96,11 +111,30 @@ for spec in dev_mean:.true. dev_inst:.false. dev_max:'"max"' dev_min:'"min"' dev
   done
 done
 
-for mode in host device host_nodev device_nodev; do
+# Regional output (reg: a region on every PE; rz: a region and some levels, which not all PEs are in; zb: some levels
+# only, the reduced k range) for every time method. l3 is not raised to a power, as its values are too large.
+for reg in "reg:5 25 5 20 -1 -1:t3 u3 f4 h3 l3 w3 t2 u2 h2 l2 w2" "rz:10 30 3 12 2 3:t3 u3 f4 h3 l3 w3" \
+           "zb:-1 -1 -1 -1 1 2:t3 u3 f4 h3 l3 w3"; do
+  name=${reg%%:*} ; rest=${reg#*:} ; region=${rest%%:*} ; fields=${rest#*:}
+  for m in mean:.true. sum:'"sum"' max:'"max"' min:'"min"' inst:.false. rms:'"rms"' pow:'"pow3"' diur:'"diurnal4"'; do
+    kind=${m%%:*} ; method=${m#*:} ; file=dev_${name}_${kind}
+    if test $kind = diur ; then echo "\"$file\", 1, \"days\", 1, \"hours\", \"time\"" >> diag_table
+    else echo "\"$file\", 6, \"hours\", 1, \"hours\", \"time\"" >> diag_table ; fi
+    for f in $fields; do
+      if test $kind = pow && test $f = l3 ; then continue ; fi
+      echo "\"test_mod\", \"$f\", \"$f\", \"$file\", \"all\", $method, \"$region\", 2" >> diag_table
+    done
+  done
+done
+
+# Room for all the files and fields, and the axes of all the regions
+sizes=" max_files = 200\n max_output_fields = 1000\n max_axes = 500\n max_num_axis_sets = 500\n"
+
+for mode in host device host_nodev device_nodev host_np4 device_np4; do
   rm -rf $mode ; mkdir $mode
   cp diag_table $mode/
   case $mode in device*) dev=.true. ;; *) dev=.false. ;; esac
-  printf "&test_diag_on_device_nml\n on_device = $dev\n/\n" > $mode/input.nml
+  printf "&test_diag_on_device_nml\n on_device = $dev\n/\n&diag_manager_nml\n$sizes/\n" > $mode/input.nml
 done
 
 test_expect_success "send_data from the host" '
@@ -112,10 +146,25 @@ test_expect_success "send_data from the device" '
 test_expect_success "device and host output are identical" '
   n=0
   for f in host/dev_*.nc*; do
-    cmp $f device/$(basename $f) || exit 1
+    same_nc $f device/$(basename $f) || exit 1
     n=$((n+1))
   done
   test $n -ge 8
+'
+test_expect_success "send_data from the host, 4 PEs" '
+  (cd host_np4 && mpirun -n 4 ../../test_diag_on_device)
+'
+test_expect_success "send_data from the device, 4 PEs" '
+  (cd device_np4 && mpirun -n 4 ../../test_diag_on_device)
+'
+test_expect_success "device and host output are identical, 4 PEs" '
+  n=0
+  for f in host_np4/dev_*.nc*; do
+    same_nc $f device_np4/$(basename $f) || exit 1
+    n=$((n+1))
+  done
+  test $n -ge 100
+  cmp host_np4/warnfile.000000.out device_np4/warnfile.000000.out
 '
 test_expect_success "device and host warnings are identical" '
   grep -q "is outside the range" host/warnfile.000000.out &&
@@ -127,7 +176,7 @@ test_expect_success "an out of range value is fatal on the device if the host is
     rm -rf fatal_$mode ; mkdir fatal_$mode
     cp diag_table fatal_$mode/
     if test $mode = device ; then dev=.true. ; else dev=.false. ; fi
-    printf "&test_diag_on_device_nml\n on_device = $dev\n/\n&diag_manager_nml\n oor_warnings_fatal = .true.\n/\n" \
+    printf "&test_diag_on_device_nml\n on_device = $dev\n/\n&diag_manager_nml\n oor_warnings_fatal = .true.\n$sizes/\n" \
       > fatal_$mode/input.nml
     if (cd fatal_$mode && mpirun -n 1 ../../test_diag_on_device > out.txt 2>&1) ; then exit 1 ; fi
     grep -q "is outside the range" fatal_$mode/out.txt || exit 1
@@ -150,7 +199,7 @@ unset OMP_TARGET_OFFLOAD
 test_expect_success "output with on_device ignored is identical to host output" '
   n=0
   for f in host_nodev/dev_*.nc*; do
-    cmp $f device_nodev/$(basename $f) || exit 1
+    same_nc $f device_nodev/$(basename $f) || exit 1
     n=$((n+1))
   done
   test $n -ge 8

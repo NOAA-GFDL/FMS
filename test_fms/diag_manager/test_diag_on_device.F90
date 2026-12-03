@@ -25,13 +25,16 @@
 !! pointer whose lower bound is 0), values equal to the missing value, fields without a missing value,
 !! weighted time means, time maxima and minima, sums, rms, powers, diurnal means, instantaneous values, and a
 !! static field. Four fields have a valid range that some values are outside of, and two have a logical
-!! mask without a missing value, so that the warnings of send_data are made. Four more fields are
+!! mask without a missing value, so that the warnings of send_data are made. With several PEs, regional output
+!! and output on a reduced k range have PEs that are in the region, partly or in full, and PEs that are not.
+!! Four more fields are
 !! computed and kept on the host only, with host-only masks (an rmask or a logical mask, 2-d and 3-d). They are
 !! posted with the same on_device, so that send_data has to copy them to the device for the post.
 program test_diag_on_device
   use fms_mod,          only: fms_init, fms_end, check_nml_error
-  use mpp_mod,          only: input_nml_file
-  use mpp_domains_mod,  only: domain2d, mpp_define_domains, mpp_get_compute_domain, mpp_get_data_domain
+  use mpp_mod,          only: input_nml_file, mpp_npes
+  use mpp_domains_mod,  only: domain2d, mpp_define_domains, mpp_define_layout, mpp_get_compute_domain, &
+                              mpp_get_data_domain
   use diag_manager_mod, only: diag_manager_init, diag_manager_end, diag_axis_init, register_diag_field, &
                               register_static_field, send_data, diag_manager_set_time_end
   use time_manager_mod, only: time_type, set_calendar_type, set_date, set_time, JULIAN, operator(+)
@@ -77,6 +80,7 @@ program test_diag_on_device
   real(r8_kind) :: x(nx), y(ny), z(nz) !< Axis data
   logical :: used             !< Return value of send_data
   logical :: on_device = .false. !< If true, post from the device
+  integer :: layout(2)           !< Layout of the domain decomposition
   integer :: i, j, k, n, io, ierr
 
   namelist /test_diag_on_device_nml/ on_device
@@ -87,7 +91,8 @@ program test_diag_on_device
   call set_calendar_type(JULIAN)
   call diag_manager_init
 
-  call mpp_define_domains((/1, nx, 1, ny/), (/1, 1/), Domain, xhalo=halo, yhalo=halo, name='test')
+  call mpp_define_layout((/1, nx, 1, ny/), mpp_npes(), layout)
+  call mpp_define_domains((/1, nx, 1, ny/), layout, Domain, xhalo=halo, yhalo=halo, name='test')
   call mpp_get_compute_domain(Domain, isc, iec, jsc, jec)
   call mpp_get_data_domain(Domain, isd, ied, jsd, jed)
 
@@ -128,7 +133,8 @@ program test_diag_on_device
   allocate(t3(isd:ied, jsd:jed, nz), u3(isd:ied, jsd:jed, nz), mask3(isd:ied, jsd:jed, nz))
   allocate(t2(isd:ied, jsd:jed), u2(isd:ied, jsd:jed), mask2(isd:ied, jsd:jed), stat(isd:ied, jsd:jed))
   allocate(f4(isc:iec, jsc:jec, nz))
-  allocate(h3(isd:ied, jsd:jed, nz), l3(isd:ied, jsd:jed, nz), hmask3(isd:ied, jsd:jed, nz), lmask3(isd:ied, jsd:jed, nz))
+  allocate(h3(isd:ied, jsd:jed, nz), l3(isd:ied, jsd:jed, nz), hmask3(isd:ied, jsd:jed, nz), &
+           lmask3(isd:ied, jsd:jed, nz))
   allocate(h2(isd:ied, jsd:jed), l2(isd:ied, jsd:jed), hmask2(isd:ied, jsd:jed), lmask2(isd:ied, jsd:jed))
 
   ! Land in a block, along the western edge of the compute domain, and in all halos
