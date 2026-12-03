@@ -695,7 +695,7 @@ CALL MPP_ERROR(FATAL,"You can not use the modern diag manager without compiling 
   if (this%FMS_diag_fields(diag_field_id)%get_multiple_send_data()) &
     buffer_the_data = .true.
 
-  !< Posts from the device cover unbuffered time averages and instantaneous values, without mask_variant
+  !< Posts from the device cover unbuffered posts of every reduction, without mask_variant
   if (dev .and. buffer_the_data) call mpp_error(FATAL, "A post from the device cannot be buffered (posts from "//&
     "OpenMP threads, in blocks, or with multiple_send_data are not supported)."//trim(field_info))
   if (dev .and. this%FMS_diag_fields(diag_field_id)%is_mask_variant()) call mpp_error(FATAL, &
@@ -1130,9 +1130,6 @@ function fms_diag_do_reduction(this, field_data, diag_field_id, oor_mask, weight
 
     !< The buffer of a field posted from the device lives on the device, from its first post on
     if (dev) then
-      if (reduction_method .ne. time_none .and. reduction_method .ne. time_average .and. &
-          reduction_method .ne. time_min .and. reduction_method .ne. time_max) call mpp_error(FATAL, &
-        "Only the none, average, min and max reductions are supported for a post from the device."//trim(field_info))
       if (is_subregional) call mpp_error(FATAL, &
         "Regional output is not supported for a post from the device."//trim(field_info))
       call buffer_ptr%map_to_device()
@@ -1164,7 +1161,8 @@ function fms_diag_do_reduction(this, field_data, diag_field_id, oor_mask, weight
       endif
     case (time_sum)
       error_msg = buffer_ptr%do_time_sum_wrapper(field_data, oor_mask, field_ptr%get_var_is_masked(), &
-        field_ptr%get_mask_variant(), bounds_in, bounds_out, missing_value, field_ptr%has_missing_value())
+        field_ptr%get_mask_variant(), bounds_in, bounds_out, missing_value, field_ptr%has_missing_value(), &
+        on_device=dev)
       if (trim(error_msg) .ne. "") then
         return
       endif
@@ -1178,14 +1176,14 @@ function fms_diag_do_reduction(this, field_data, diag_field_id, oor_mask, weight
     case (time_power)
       error_msg = buffer_ptr%do_time_sum_wrapper(field_data, oor_mask, field_ptr%get_var_is_masked(), &
         field_ptr%get_mask_variant(), bounds_in, bounds_out, missing_value, field_ptr%has_missing_value(), &
-        weight=weight, pow_value=field_yaml_ptr%get_pow_value())
+        weight=weight, pow_value=field_yaml_ptr%get_pow_value(), on_device=dev)
       if (trim(error_msg) .ne. "") then
         return
       endif
     case (time_rms)
       error_msg = buffer_ptr%do_time_sum_wrapper(field_data, oor_mask, field_ptr%get_var_is_masked(), &
         field_ptr%get_mask_variant(), bounds_in, bounds_out, missing_value, field_ptr%has_missing_value(), &
-        weight=weight, pow_value = 2)
+        weight=weight, pow_value = 2, on_device=dev)
       if (trim(error_msg) .ne. "") then
         return
       endif
@@ -1196,7 +1194,7 @@ function fms_diag_do_reduction(this, field_data, diag_field_id, oor_mask, weight
       call buffer_ptr%set_diurnal_section_index(time)
       error_msg = buffer_ptr%do_time_sum_wrapper(field_data, oor_mask, field_ptr%get_var_is_masked(), &
         field_ptr%get_mask_variant(), bounds_in, bounds_out, missing_value, field_ptr%has_missing_value(), &
-        weight=weight)
+        weight=weight, on_device=dev)
       if (trim(error_msg) .ne. "") then
         return
       endif

@@ -353,16 +353,20 @@ subroutine SUM_MASK_(data_out, data_in, weight_sum, bounds_in, bounds_out, mask,
 
   weight_sum = weight_sum + weight_scale
   if (present(pow)) then
-    do k = 0, ke_out - ks_out
-      do j = 0, je_out - js_out
-        do i = 0, ie_out - is_out
-          where (mask(is_in + i, js_in + j, ks_in + k, :))
-            data_out(is_out + i, js_out + j, ks_out + k, :, diurnal) =           &
-                   data_out(is_out + i, js_out + j, ks_out + k, :, diurnal)  &
-                 + (data_in(is_in +i, js_in + j, ks_in + k, :) * weight_scale) ** pow
-          elsewhere
-            data_out(is_out + i, js_out + j, ks_out + k, :, diurnal) = missing_value
-          endwhere
+    pow_loc = pow
+    !$omp target teams loop collapse(4) if(dev)
+    do l = 1, nl
+      do k = 0, ke_out - ks_out
+        do j = 0, je_out - js_out
+          do i = 0, ie_out - is_out
+            if (mask(is_in + i, js_in + j, ks_in + k, l)) then
+              data_out(is_out + i, js_out + j, ks_out + k, l, diurnal) =           &
+                     data_out(is_out + i, js_out + j, ks_out + k, l, diurnal)  &
+                   + (data_in(is_in +i, js_in + j, ks_in + k, l) * weight_scale) ** pow_loc
+            else
+              data_out(is_out + i, js_out + j, ks_out + k, l, diurnal) = missing_value
+            endif
+          enddo
         enddo
       enddo
     enddo
@@ -477,6 +481,7 @@ subroutine SUM_NO_MASK_(data_out, data_in, weight_sum, bounds_in, bounds_out, di
                                                             !! the input buffer
   integer :: is_out, ie_out, js_out, je_out, ks_out, ke_out !< Starting and ending indices of each dimention for
                                                             !! the output buffer
+  integer :: pow_loc    !< Local copy of the optional pow value, which a kernel cannot read from the dummy
   integer :: i, j, k, l !< For looping
   integer :: nl         !< Size of the fourth dimension
   logical :: dev        !< .True. if the update is done on the device
@@ -501,12 +506,16 @@ subroutine SUM_NO_MASK_(data_out, data_in, weight_sum, bounds_in, bounds_out, di
   weight_sum = weight_sum + weight_scale
 
   if (present(pow)) then
-    do k = 0, ke_out - ks_out
-      do j = 0, je_out - js_out
-        do i = 0, ie_out - is_out
-          data_out(is_out + i, js_out + j, ks_out + k,  :, diurnal) =  &
-            data_out(is_out + i, js_out + j, ks_out + k, :, diurnal)  &
-            + (data_in(is_in +i, js_in + j, ks_in + k, :) * weight_scale) ** pow
+    pow_loc = pow
+    !$omp target teams loop collapse(4) if(dev)
+    do l = 1, nl
+      do k = 0, ke_out - ks_out
+        do j = 0, je_out - js_out
+          do i = 0, ie_out - is_out
+            data_out(is_out + i, js_out + j, ks_out + k, l, diurnal) =  &
+              data_out(is_out + i, js_out + j, ks_out + k, l, diurnal)  &
+              + (data_in(is_in +i, js_in + j, ks_in + k, l) * weight_scale) ** pow_loc
+          enddo
         enddo
       enddo
     enddo
