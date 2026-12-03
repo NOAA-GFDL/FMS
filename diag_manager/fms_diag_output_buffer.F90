@@ -237,19 +237,32 @@ subroutine get_buffer (this, buff_out, field_name)
   buff_size(4) = size(this%buffer,4)
   buff_size(5) = size(this%buffer,5)
 
+  !< The copy is typed because nvfortran does not assign to a polymorphic array correctly
   select type (buff=>this%buffer)
     type is (real(r4_kind))
       allocate(real(r4_kind) :: buff_out(buff_size(1), buff_size(2), buff_size(3), buff_size(4), buff_size(5)))
-      buff_out = buff
+      select type (copy => buff_out)
+        type is (real(r4_kind))
+          copy = buff
+      end select
     type is (real(r8_kind))
       allocate(real(r8_kind) :: buff_out(buff_size(1), buff_size(2), buff_size(3), buff_size(4), buff_size(5)))
-      buff_out = buff
+      select type (copy => buff_out)
+        type is (real(r8_kind))
+          copy = buff
+      end select
     type is (integer(i4_kind))
       allocate(integer(i4_kind) :: buff_out(buff_size(1), buff_size(2), buff_size(3), buff_size(4), buff_size(5)))
-      buff_out = buff
+      select type (copy => buff_out)
+        type is (integer(i4_kind))
+          copy = buff
+      end select
     type is (integer(i8_kind))
       allocate(integer(i8_kind) :: buff_out(buff_size(1), buff_size(2), buff_size(3), buff_size(4), buff_size(5)))
-      buff_out = buff
+      select type (copy => buff_out)
+        type is (integer(i8_kind))
+          copy = buff
+      end select
     class default
       call mpp_error(FATAL, "get_buffer: buffer allocated to invalid type(must be integer or real, kind size 4 or 8)."&
                             //"field name: "// field_name)
@@ -792,16 +805,10 @@ function do_time_sum_wrapper(this, field_data, mask, is_masked, mask_variant, bo
                                                                         !! the OpenMP device, where the update is done
   character(len=150) :: err_msg
 
-  integer :: i, j, k, l, n1, n2, n3, n4 !< For looping
   logical :: dev         !< .True. if the update is done on the device
-  logical :: has_missing !< .True. if the data hold the missing value
 
   dev = .false.
   if (present(on_device)) dev = on_device
-  n1 = size(field_data,1)
-  n2 = size(field_data,2)
-  n3 = size(field_data,3)
-  n4 = size(field_data,4)
   !< Unmasked data must not hold the missing value. The ANY() of the check is a reduction that can run on the device.
   !TODO This will be expanded for integers
   err_msg = ""
@@ -810,12 +817,7 @@ function do_time_sum_wrapper(this, field_data, mask, is_masked, mask_variant, bo
       select type (field_data)
       type is (real(kind=r8_kind))
         if (.not. is_masked) then
-          has_missing = .false.
-          !$omp target teams loop collapse(4) reduction(.or.:has_missing) map(tofrom: has_missing) if(dev)
-          do l = 1, n4 ; do k = 1, n3 ; do j = 1, n2 ; do i = 1, n1
-            if (field_data(i,j,k,l) .eq. missing_value) has_missing = .true.
-          enddo ; enddo ; enddo ; enddo
-          if (has_missing) &
+          if (has_missing_r8(field_data, missing_value, dev)) &
             err_msg = "You cannot pass data with missing values without masking them!"
         endif
         call do_time_sum_update(output_buffer, this%weight_sum, field_data, mask, is_masked, mask_variant, &
@@ -828,12 +830,7 @@ function do_time_sum_wrapper(this, field_data, mask, is_masked, mask_variant, bo
       select type (field_data)
       type is (real(kind=r4_kind))
         if (.not. is_masked) then
-          has_missing = .false.
-          !$omp target teams loop collapse(4) reduction(.or.:has_missing) map(tofrom: has_missing) if(dev)
-          do l = 1, n4 ; do k = 1, n3 ; do j = 1, n2 ; do i = 1, n1
-            if (field_data(i,j,k,l) .eq. missing_value) has_missing = .true.
-          enddo ; enddo ; enddo ; enddo
-          if (has_missing) &
+          if (has_missing_r4(field_data, missing_value, dev)) &
             err_msg = "You cannot pass data with missing values without masking them!"
         endif
         call do_time_sum_update(output_buffer, this%weight_sum, field_data, mask, is_masked, mask_variant, &
@@ -846,6 +843,55 @@ function do_time_sum_wrapper(this, field_data, mask, is_masked, mask_variant, bo
       err_msg="do_time_sum_wrapper::the output buffer is not a valid type, must be real(r8_kind) or real(r4_kind)"
   end select
 end function do_time_sum_wrapper
+
+!> @brief Checks if r8 data hold the missing value. Typed routines are used because nvfortran does not run a
+!! reduction in a target region correctly on the host through a narrowed polymorphic selector.
+!! @return .True. if the data hold the missing value
+function has_missing_r8(field_data, missing_value, on_device) &
+  result(found)
+  real(kind=r8_kind), intent(in) :: field_data(:,:,:,:) !< Data to check
+  real(kind=r8_kind), intent(in) :: missing_value       !< Missing_value of the field
+  logical,            intent(in) :: on_device           !< .True. if the data are on the OpenMP device
+  logical :: found
+
+  integer :: i, j, k, l !< For looping
+
+  found = .false.
+  if (on_device) then
+    !$omp target teams loop collapse(4) reduction(.or.:found) map(tofrom: found)
+    do l = 1, size(field_data,4) ; do k = 1, size(field_data,3) ; do j = 1, size(field_data,2)
+      do i = 1, size(field_data,1)
+        if (field_data(i,j,k,l) .eq. missing_value) found = .true.
+      enddo
+    enddo ; enddo ; enddo
+  else
+    found = any(field_data .eq. missing_value)
+  endif
+end function has_missing_r8
+
+!> @brief Checks if r4 data hold the missing value
+!! @return .True. if the data hold the missing value
+function has_missing_r4(field_data, missing_value, on_device) &
+  result(found)
+  real(kind=r4_kind), intent(in) :: field_data(:,:,:,:) !< Data to check
+  real(kind=r8_kind), intent(in) :: missing_value       !< Missing_value of the field
+  logical,            intent(in) :: on_device           !< .True. if the data are on the OpenMP device
+  logical :: found
+
+  integer :: i, j, k, l !< For looping
+
+  found = .false.
+  if (on_device) then
+    !$omp target teams loop collapse(4) reduction(.or.:found) map(tofrom: found)
+    do l = 1, size(field_data,4) ; do k = 1, size(field_data,3) ; do j = 1, size(field_data,2)
+      do i = 1, size(field_data,1)
+        if (field_data(i,j,k,l) .eq. missing_value) found = .true.
+      enddo
+    enddo ; enddo ; enddo
+  else
+    found = any(field_data .eq. missing_value)
+  endif
+end function has_missing_r4
 
 !> Finishes calculations for any reductions that use an average (avg, rms, pow)
 !! TODO add mask and any other needed args for adjustment, and pass in the adjusted mask

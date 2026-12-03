@@ -158,17 +158,13 @@ module fms_diag_reduction_methods_mod
         oor_mask(i,j,k,l) = mask(i,j,k,l)
       enddo ; enddo ; enddo ; enddo
     elseif (allocated(rmask)) then
+      !< The loops are in typed routines: nvfortran does not capture the narrowed selector of a polymorphic
+      !! allocatable correctly in a target region that runs on the host.
       select type (rmask)
       type is (real(kind=r8_kind))
-        !$omp target teams loop collapse(4) if(on_device)
-        do l = 1, n4 ; do k = 1, n3 ; do j = 1, n2 ; do i = 1, n1
-          oor_mask(i,j,k,l) = .NOT.(rmask(i,j,k,l) < 0.5_r8_kind)
-        enddo ; enddo ; enddo ; enddo
+        call init_mask_r8(oor_mask, rmask, on_device)
       type is (real(kind=r4_kind))
-        !$omp target teams loop collapse(4) if(on_device)
-        do l = 1, n4 ; do k = 1, n3 ; do j = 1, n2 ; do i = 1, n1
-          oor_mask(i,j,k,l) = .NOT.(rmask(i,j,k,l) < 0.5_r4_kind)
-        enddo ; enddo ; enddo ; enddo
+        call init_mask_r4(oor_mask, rmask, on_device)
       class default
         !$omp target teams loop collapse(4) if(on_device)
         do l = 1, n4 ; do k = 1, n3 ; do j = 1, n2 ; do i = 1, n1
@@ -183,6 +179,42 @@ module fms_diag_reduction_methods_mod
     endif
 
   end subroutine init_mask
+
+  !> @brief Sets the logical mask from an r8 rmask
+  subroutine init_mask_r8(oor_mask, rmask, on_device)
+    LOGICAL,            DIMENSION(:,:,:,:), INTENT(inout) :: oor_mask !< The mask
+    REAL(kind=r8_kind), DIMENSION(:,:,:,:), INTENT(in)    :: rmask    !< The masking values
+    LOGICAL,                                INTENT(in)    :: on_device !< If true, rmask and oor_mask are on the
+                                                                       !! OpenMP device
+    integer :: i, j, k, l, n1, n2, n3, n4 !< For looping
+
+    n1 = SIZE(oor_mask, 1)
+    n2 = SIZE(oor_mask, 2)
+    n3 = SIZE(oor_mask, 3)
+    n4 = SIZE(oor_mask, 4)
+    !$omp target teams loop collapse(4) if(on_device)
+    do l = 1, n4 ; do k = 1, n3 ; do j = 1, n2 ; do i = 1, n1
+      oor_mask(i,j,k,l) = .NOT.(rmask(i,j,k,l) < 0.5_r8_kind)
+    enddo ; enddo ; enddo ; enddo
+  end subroutine init_mask_r8
+
+  !> @brief Sets the logical mask from an r4 rmask
+  subroutine init_mask_r4(oor_mask, rmask, on_device)
+    LOGICAL,            DIMENSION(:,:,:,:), INTENT(inout) :: oor_mask !< The mask
+    REAL(kind=r4_kind), DIMENSION(:,:,:,:), INTENT(in)    :: rmask    !< The masking values
+    LOGICAL,                                INTENT(in)    :: on_device !< If true, rmask and oor_mask are on the
+                                                                       !! OpenMP device
+    integer :: i, j, k, l, n1, n2, n3, n4 !< For looping
+
+    n1 = SIZE(oor_mask, 1)
+    n2 = SIZE(oor_mask, 2)
+    n3 = SIZE(oor_mask, 3)
+    n4 = SIZE(oor_mask, 4)
+    !$omp target teams loop collapse(4) if(on_device)
+    do l = 1, n4 ; do k = 1, n3 ; do j = 1, n2 ; do i = 1, n1
+      oor_mask(i,j,k,l) = .NOT.(rmask(i,j,k,l) < 0.5_r4_kind)
+    enddo ; enddo ; enddo ; enddo
+  end subroutine init_mask_r4
 
   !> @brief Sets the weight based on the weight passed into send_data (1.0_r8_kind if the weight is not passed in)
   !! The weight will be saved as an r8 and converted to r4 as needed

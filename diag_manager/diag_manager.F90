@@ -4700,7 +4700,25 @@ END FUNCTION register_static_field
 
     !< The error checking is done in accept_data
     if (present(mask)) mask_local = mask
-    if (present(rmask)) rmask_local = rmask
+    if (present(rmask)) then
+      !< The copy is typed because nvfortran does not copy a polymorphic array correctly with an assignment
+      select type (rmask)
+      type is (real(kind=r8_kind))
+        allocate(real(kind=r8_kind) :: rmask_local(size(rmask,1), size(rmask,2), size(rmask,3), size(rmask,4)))
+        select type (rmask_copy => rmask_local)
+        type is (real(kind=r8_kind))
+          rmask_copy = rmask
+        end select
+      type is (real(kind=r4_kind))
+        allocate(real(kind=r4_kind) :: rmask_local(size(rmask,1), size(rmask,2), size(rmask,3), size(rmask,4)))
+        select type (rmask_copy => rmask_local)
+        type is (real(kind=r4_kind))
+          rmask_copy = rmask
+        end select
+      class default
+        rmask_local = rmask
+      end select
+    endif
 
     call fms_diag_object%fms_diag_accept_data(diag_field_id, field, mask_local, rmask_local, &
                                                           time, is_in, js_in, ks_in, ie_in, je_in, ke_in, weight, &
