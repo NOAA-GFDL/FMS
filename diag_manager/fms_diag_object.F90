@@ -1093,8 +1093,6 @@ function fms_diag_do_reduction(this, field_data, diag_field_id, oor_mask, weight
 
         select type (diag_axis => this%diag_axis(axis_ids(i))%axis)
         type is (fmsDiagSubAxis_type)
-          if (dev) call mpp_error(FATAL, "Output on a sub-axis (zbounds or a region) is not supported for a "//&
-            "post from the device."//trim(field_info))
           sindex = diag_axis%get_starting_index()
           eindex = diag_axis%get_ending_index()
           compute_idx = diag_axis%get_compute_indices()
@@ -1128,8 +1126,6 @@ function fms_diag_do_reduction(this, field_data, diag_field_id, oor_mask, weight
 
     !< The buffer of a field posted from the device lives on the device, from its first post on
     if (dev) then
-      if (is_subregional) call mpp_error(FATAL, &
-        "Regional output is not supported for a post from the device."//trim(field_info))
       call buffer_ptr%map_to_device()
       buffer_ptr%host_current = .false.
     elseif (buffer_ptr%on_device) then

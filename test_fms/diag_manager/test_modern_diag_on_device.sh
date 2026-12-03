@@ -29,6 +29,22 @@
 # Set common test settings.
 . ../test-lib.sh
 
+# Compares two output files. The files of a regional output have the data of their sub region axes from
+# memory that write_axis_meta_data does not set (the values vary from run to run, with the host's too), so
+# for these the comparison leaves the data of those axes out. The others are compared byte by byte.
+same_nc () {
+  case $1 in
+    *_reg_*|*_rz_*|*_zb_*)
+      for f in "$1" "$2"; do
+        ncdump -p 9,17 "$f" | awk '/^ [a-z_0-9]*_sub[0-9]+ = / {skip=1}
+          skip {if ($0 ~ /;[ ]*$/) skip=0; next} {print}' \
+          > "$(dirname "$f")/dump_$(basename "$f")" || return 1
+      done
+      cmp "$(dirname "$1")/dump_$(basename "$1")" "$(dirname "$2")/dump_$(basename "$2")" ;;
+    *) cmp "$1" "$2" ;;
+  esac
+}
+
 if [ -z "${parser_skip}" ]; then
 output_dir
 
@@ -187,12 +203,21 @@ diag_files:
     kind: r8
 _EOF
 
-# Adds a file with fields (name:kind) of one reduction to diag_table.yaml
+# Adds a file with fields (name:kind) of one reduction to diag_table.yaml. The fourth argument is the region of the
+# file ("x1 x2 y1 y2"), the fifth the range in z of the fields ("z1 z2"). Both are optional.
 add_file () {
-  printf -- "- file_name: $1\n  time_units: hours\n  unlimdim: time\n  freq: 6 hours\n  varlist:\n" >> diag_table.yaml
+  printf -- "- file_name: $1\n  time_units: hours\n  unlimdim: time\n  freq: 6 hours\n" >> diag_table.yaml
+  if [ -n "$4" ]; then
+    printf -- "  sub_region:\n  - grid_type: latlon\n" >> diag_table.yaml
+    x1=${4%% *} ; r=${4#* } ; x2=${r%% *} ; r=${r#* } ; y1=${r%% *} ; y2=${r#* }
+    printf -- "    corner1: $x1. $y1.\n    corner2: $x2. $y1.\n    corner3: $x2. $y2.\n    corner4: $x1. $y2.\n" \
+      >> diag_table.yaml
+  fi
+  printf -- "  varlist:\n" >> diag_table.yaml
   for fk in $3; do
     printf -- "  - module: test_mod\n    var_name: ${fk%%:*}\n    reduction: $2\n    kind: ${fk#*:}\n" \
       >> diag_table.yaml
+    if [ -n "$5" ]; then printf -- "    zbounds: ${5% *}. ${5#* }.\n" >> diag_table.yaml ; fi
   done
 }
 
@@ -209,13 +234,24 @@ for red in average sum rms pow3 diurnal4 max min none; do
   add_file dev_v$red $red "$fields"
 done
 
-for mode in host device host_miss device_miss host_nodev device_nodev; do
+# Regional output (reg: a region on every PE; rz: a region and some levels, which not all PEs are in; zb: some levels
+# only), of all reductions
+for red in average sum rms pow3 diurnal4 max min none; do
+  add_file dev_reg_$red $red "t3:r8 u3:r4 f4:r4 h3:r8 l3:r8 t2:r8 u2:r4 h2:r8 l2:r8" "5 25 5 20"
+  add_file dev_rz_$red $red "t3:r8 u3:r4 f4:r4 h3:r8 l3:r8" "10 30 3 12" "2 3"
+  add_file dev_zb_$red $red "t3:r8 u3:r4 f4:r4 h3:r8 l3:r8 v3:r8" "" "1 2"
+done
+
+# Room for all the files and fields, and the axes of all the regions
+sizes=" max_files = 200\n max_output_fields = 1000\n max_axes = 500\n max_num_axis_sets = 500\n"
+
+for mode in host device host_miss device_miss host_nodev device_nodev host_np4 device_np4; do
   rm -rf $mode ; mkdir $mode
   cp diag_table.yaml $mode/
   case $mode in device*) dev=.true. ;; *) dev=.false. ;; esac
   case $mode in *_miss) miss=.true. ;; *) miss=.false. ;; esac
   printf "&test_diag_on_device_nml\n on_device = $dev\n f4_missing = .false.\n u2_missing = $miss\n/\n" > $mode/input.nml
-  printf "&diag_manager_nml\n use_modern_diag = .true.\n/\n" >> $mode/input.nml
+  printf "&diag_manager_nml\n use_modern_diag = .true.\n$sizes/\n" >> $mode/input.nml
 done
 
 test_expect_success "modern send_data from the host" '
@@ -227,10 +263,24 @@ test_expect_success "modern send_data from the device" '
 test_expect_success "modern device and host output are identical" '
   n=0
   for f in host/dev_*.nc*; do
-    cmp $f device/$(basename $f) || exit 1
+    same_nc $f device/$(basename $f) || exit 1
     n=$((n+1))
   done
-  test $n -ge 16
+  test $n -ge 40
+'
+test_expect_success "modern send_data from the host, 4 PEs" '
+  (cd host_np4 && mpirun -n 4 ../../test_diag_on_device)
+'
+test_expect_success "modern send_data from the device, 4 PEs" '
+  (cd device_np4 && mpirun -n 4 ../../test_diag_on_device)
+'
+test_expect_success "modern device and host output are identical, 4 PEs" '
+  n=0
+  for f in host_np4/dev_*.nc*; do
+    same_nc $f device_np4/$(basename $f) || exit 1
+    n=$((n+1))
+  done
+  test $n -ge 60
 '
 test_expect_failure "modern host post of unmasked data with a missing value" '
   (cd host_miss && mpirun -n 1 ../../test_diag_on_device)
@@ -250,10 +300,10 @@ unset OMP_TARGET_OFFLOAD
 test_expect_success "modern output with on_device ignored is identical to host output" '
   n=0
   for f in host_nodev/dev_*.nc*; do
-    cmp $f device_nodev/$(basename $f) || exit 1
+    same_nc $f device_nodev/$(basename $f) || exit 1
     n=$((n+1))
   done
-  test $n -ge 16
+  test $n -ge 40
 '
 fi
 test_done
