@@ -31,15 +31,19 @@
 !! Four more fields are
 !! computed and kept on the host only, with host-only masks (an rmask or a logical mask, 2-d and 3-d). They are
 !! posted with the same on_device, so that send_data has to copy them to the device for the post.
+!! post_threads, post_block and multiple_send make posts that a post from the device does not support (from two OpenMP
+!! threads, in blocks, and of a field registered with multiple_send_data): the scripts check that they are fatal
+!! with on_device and work without it (if there is an OpenMP device, which it prints).
 program test_diag_on_device
   use fms_mod,          only: fms_init, fms_end, check_nml_error
-  use mpp_mod,          only: input_nml_file, mpp_npes
+  use mpp_mod,          only: input_nml_file, mpp_npes, mpp_pe, mpp_root_pe
   use mpp_domains_mod,  only: domain2d, mpp_define_domains, mpp_define_layout, mpp_get_compute_domain, &
                               mpp_get_data_domain
   use diag_manager_mod, only: diag_manager_init, diag_manager_end, diag_axis_init, register_diag_field, &
-                              register_static_field, send_data, diag_manager_set_time_end
+                              register_static_field, send_data, diag_manager_set_time_end, diag_send_complete
   use time_manager_mod, only: time_type, set_calendar_type, set_date, set_time, JULIAN, operator(+)
   use platform_mod,     only: r4_kind, r8_kind
+!$ use omp_lib,         only: omp_get_num_threads, omp_get_num_devices
 
   implicit none
 
@@ -84,14 +88,22 @@ program test_diag_on_device
   real(r8_kind) :: x(nx), y(ny), z(nz) !< Axis data
   logical :: used             !< Return value of send_data
   logical :: on_device = .false. !< If true, post from the device
+  logical :: post_threads = .false.  !< If true, f4 is posted from a region of 2 OpenMP threads
+  logical :: post_block = .false.    !< If true, t2 is posted in two blocks of the compute domain
+  logical :: multiple_send = .false. !< If true, f4 is registered with multiple_send_data
+  integer :: nobserved = 1           !< Number of threads in the region that posts f4
+  integer :: ndevices = 0            !< Number of OpenMP devices
+  integer :: imid                    !< Last x index of the first block of t2
   integer :: layout(2)           !< Layout of the domain decomposition
   integer :: i, j, k, n, io, ierr
 
-  namelist /test_diag_on_device_nml/ on_device
+  namelist /test_diag_on_device_nml/ on_device, post_threads, post_block, multiple_send
 
   call fms_init
   read (input_nml_file, test_diag_on_device_nml, iostat=io)
   ierr = check_nml_error(io, 'test_diag_on_device_nml')
+  !$ ndevices = omp_get_num_devices()
+  if (mpp_pe() == mpp_root_pe()) print '(a,i0)', 'OpenMP devices: ', ndevices
   call set_calendar_type(JULIAN)
   call diag_manager_init
 
@@ -116,7 +128,7 @@ program test_diag_on_device
   id_t2 = register_diag_field('test_mod', 't2', (/id_x, id_y/), Time, 't2', 'none', missing_value=missing)
   id_u2 = register_diag_field('test_mod', 'u2', (/id_x, id_y/), Time, 'u2', 'none')
   id_f4 = register_diag_field('test_mod', 'f4', (/id_x, id_y, id_z/), Time, 'f4', 'none', &
-                              missing_value=real(missing, r4_kind))
+                              missing_value=real(missing, r4_kind), multiple_send_data=multiple_send)
   id_h3 = register_diag_field('test_mod', 'h3', (/id_x, id_y, id_z/), Time, 'h3', 'none', missing_value=missing)
   id_h2 = register_diag_field('test_mod', 'h2', (/id_x, id_y/), Time, 'h2', 'none', missing_value=missing)
   id_l3 = register_diag_field('test_mod', 'l3', (/id_x, id_y, id_z/), Time, 'l3', 'none', missing_value=missing)
@@ -225,11 +237,27 @@ program test_diag_on_device
                      je_in=jec-jsd+1, ke_in=nz, rmask=mask3, weight=weight, on_device=on_device)
     used = send_data(id_u3, u3, Time, is_in=isc-isd+1, js_in=jsc-jsd+1, ks_in=1, ie_in=iec-isd+1, &
                      je_in=jec-jsd+1, ke_in=nz, rmask=pmask3, on_device=on_device)
-    used = send_data(id_t2, t2, Time, is_in=isc-isd+1, ie_in=iec-isd+1, js_in=jsc-jsd+1, je_in=jec-jsd+1, &
-                     rmask=mask2, weight=weight, on_device=on_device)
+    if (post_block) then
+      ! Two blocks of the compute domain, with indices relative to it
+      imid = (isc + iec) / 2
+      used = send_data(id_t2, t2(isc:imid,jsc:jec), Time, is_in=1, js_in=1, on_device=on_device)
+      used = send_data(id_t2, t2(imid+1:iec,jsc:jec), Time, is_in=imid-isc+2, js_in=1, on_device=on_device)
+    else
+      used = send_data(id_t2, t2, Time, is_in=isc-isd+1, ie_in=iec-isd+1, js_in=jsc-jsd+1, je_in=jec-jsd+1, &
+                       rmask=mask2, weight=weight, on_device=on_device)
+    endif
     used = send_data(id_u2, u2, Time, is_in=isc-isd+1, ie_in=iec-isd+1, js_in=jsc-jsd+1, je_in=jec-jsd+1, &
                      on_device=on_device)
-    used = send_data(id_f4, f4, Time, weight=real(weight, r4_kind), on_device=on_device)
+    if (post_threads) then
+      !$omp parallel num_threads(2)
+      !$omp master
+      !$ nobserved = omp_get_num_threads()
+      !$omp end master
+      call post_f4()
+      !$omp end parallel
+    else
+      call post_f4()
+    endif
     used = send_data(id_h3, h3, Time, is_in=isc-isd+1, js_in=jsc-jsd+1, ks_in=1, ie_in=iec-isd+1, &
                      je_in=jec-jsd+1, ke_in=nz, rmask=hmask3, weight=weight, on_device=on_device)
     used = send_data(id_h2, h2, Time, is_in=isc-isd+1, ie_in=iec-isd+1, js_in=jsc-jsd+1, je_in=jec-jsd+1, &
@@ -250,9 +278,20 @@ program test_diag_on_device
                      mask=vmask2, weight=weight, on_device=on_device)
     used = send_data(id_w2, h2, Time, is_in=isc-isd+1, ie_in=iec-isd+1, js_in=jsc-jsd+1, je_in=jec-jsd+1, &
                      mask=lmask2, weight=weight, on_device=on_device)
+    if (post_threads .or. post_block .or. multiple_send) call diag_send_complete(Time_step)
   enddo
 
+  if (post_threads) print '(a,i0)', 'threads in the region: ', nobserved
   call diag_manager_end(Time)
   !$omp target exit data map(delete: mask3, mask2, t3, u3, t2, u2, f4, stat)
   call fms_end
+
+contains
+
+  !> Posts f4, from the thread that calls it
+  subroutine post_f4()
+    logical :: used_f4 !< Return value of send_data
+
+    used_f4 = send_data(id_f4, f4, Time, weight=real(weight, r4_kind), on_device=on_device)
+  end subroutine post_f4
 end program test_diag_on_device

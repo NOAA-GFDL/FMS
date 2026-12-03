@@ -36,7 +36,8 @@ same_nc () {
   case $1 in
     *_reg_*|*_rz_*|*_zb_*)
       for f in "$1" "$2"; do
-        ncdump -p 9,17 "$f" | awk '/^ [a-z_0-9]*_sub[0-9]+ = / {skip=1} skip {if ($0 ~ /;[ ]*$/) skip=0; next} {print}' \
+        ncdump -p 9,17 "$f" | awk '/^ [a-z_0-9]*_sub[0-9]+ = / {skip=1}
+          skip {if ($0 ~ /;[ ]*$/) skip=0; next} {print}' \
           > "$(dirname "$f")/dump_$(basename "$f")" || return 1
       done
       cmp "$(dirname "$1")/dump_$(basename "$1")" "$(dirname "$2")/dump_$(basename "$2")" ;;
@@ -201,6 +202,40 @@ test_expect_success "regional output with a variable mask is fatal on the device
     grep "regional output NOT supported with mask_variant" fatal_mv_$mode/out.txt | head -1 > fatal_mv_$mode/msg.txt
   done
   cmp fatal_mv_host/msg.txt fatal_mv_device/msg.txt
+'
+
+# Posts that a post from the device does not support are fatal with on_device, and work from the host.
+# neg_case NAME 'program namelist settings' 'diag_manager_nml settings' 'text of the message' ['host output that
+# means there is nothing to check']. Without an OpenMP device on_device is ignored, and there is nothing to check.
+neg_case () {
+  for mode in host device; do
+    d=neg_$1_$mode
+    rm -rf $d ; mkdir $d
+    printf "test_diag_on_device\n2 1 1 0 0 0\n\"neg_mean\", 6, \"hours\", 1, \"hours\", \"time\"\n" > $d/diag_table
+    for f in t3 f4; do
+      echo "\"test_mod\", \"$f\", \"$f\", \"neg_mean\", \"all\", .true., \"none\", 2" >> $d/diag_table
+    done
+    if test $mode = device ; then dev=.true. ; else dev=.false. ; fi
+    printf "&test_diag_on_device_nml\n on_device = $dev\n $2\n/\n&diag_manager_nml\n $3\n/\n" > $d/input.nml
+  done
+  (cd neg_$1_host && mpirun -n 1 ../../test_diag_on_device > out.txt 2>&1) || return 1
+  if grep -q "OpenMP devices: 0" neg_$1_host/out.txt ; then return 0 ; fi
+  if test -n "$5" && grep -q "$5" neg_$1_host/out.txt ; then return 0 ; fi
+  if (cd neg_$1_device && mpirun -n 1 ../../test_diag_on_device > out.txt 2>&1) ; then return 1 ; fi
+  grep -q "$4" neg_$1_device/out.txt
+}
+
+test_expect_success "use_refactored_send is fatal on the device" '
+  neg_case refactored "" "use_refactored_send = .true." "use_refactored_send is not supported"
+'
+test_expect_success "debug_diag_manager is fatal on the device" '
+  neg_case debug "" "debug_diag_manager = .true." "debug_diag_manager is not supported"
+'
+# Without OpenMP threads (no OpenMP, or regions that are not run in parallel) there is nothing to check
+test_expect_success "posts from OpenMP threads are fatal on the device" '
+  export OMP_DYNAMIC=false
+  neg_case threads "post_threads = .true." "" "posts from OpenMP threads are not supported" \
+    "threads in the region: 1"
 '
 
 export OMP_TARGET_OFFLOAD=disabled

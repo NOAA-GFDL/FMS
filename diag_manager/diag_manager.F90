@@ -1621,7 +1621,10 @@ END FUNCTION register_static_field
                                                !! that is on the device is used as it is, so its device copy
                                                !! must be current. An array that is not is copied there for
                                                !! the post. The default is false. It is ignored if OpenMP
-                                               !! target regions run on the host.
+                                               !! target regions run on the host. A field that has been posted
+                                               !! with it must always be, and it is fatal to post from several
+                                               !! host OpenMP threads, or with use_refactored_send or
+                                               !! debug_diag_manager.
 
     CLASS(*), ALLOCATABLE :: field_out(:,:,:) !< Local copy of field
     LOGICAL, DIMENSION(SIZE(field,1),SIZE(field,2),1) ::  mask_out !< Local copy of mask
@@ -1768,7 +1771,10 @@ END FUNCTION register_static_field
                                                !! that is on the device is used as it is, so its device copy
                                                !! must be current. An array that is not is copied there for
                                                !! the post. The default is false. It is ignored if OpenMP
-                                               !! target regions run on the host.
+                                               !! target regions run on the host. A field that has been posted
+                                               !! with it must always be, and it is fatal to post from several
+                                               !! host OpenMP threads, or with use_refactored_send or
+                                               !! debug_diag_manager.
 
     REAL(kind=r4_kind), POINTER :: field_r4(:,:,:), rmask_r4(:,:,:) !< field or rmask with lower bounds of 1
     REAL(kind=r8_kind), POINTER :: field_r8(:,:,:), rmask_r8(:,:,:) !< field or rmask with lower bounds of 1
@@ -1860,7 +1866,10 @@ END FUNCTION register_static_field
                                                !! that is on the device is used as it is, so its device copy
                                                !! must be current. An array that is not is copied there for
                                                !! the post. The default is false. It is ignored if OpenMP
-                                               !! target regions run on the host.
+                                               !! target regions run on the host. A field that has been posted
+                                               !! with it must always be, and it is fatal to post from several
+                                               !! host OpenMP threads, or with use_refactored_send or
+                                               !! debug_diag_manager.
 
     REAL :: weight1
     REAL :: missvalue
