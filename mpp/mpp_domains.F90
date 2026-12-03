@@ -1315,6 +1315,9 @@ module mpp_domains_mod
   !! adding the specified domain decomposed field. This is the first step in performing a combined update for a group
   !! of fields within the same domain decomposition.
   !!
+  !! All fields that need to be updated should be added to the group update structure before starting the update. Once
+  !! an update is performed, no additional fields can be added until the current update is completed. 
+  !!
   !! After adding all necessary fields via one or more calls to this interface, the group update type is then used
   !! in @ref mpp_start_group_update to start the non-blocking update process, followed by
   !! @ref mpp_complete_group_update to complete it. Alternatively, a blocking update can be performed using
@@ -1374,7 +1377,10 @@ module mpp_domains_mod
   !! as the corresponding array that was added via @ref mpp_create_group_update.
   !!
   !! Each call to this routine will reset the next field in the group update type, in the order added. Once a group
-  !! update is started, the next field updated by this routine will reset to the first field added.
+  !! update is started, the next field updated by this routine will reset to the first field added. The internally
+  !! tracked next field index is maintained internally and automatically wraps around to the first field after
+  !! reaching the last one. The scalar and vector next field index are tracked separately, ensuring that scalar
+  !! and vector fields are updated in the correct order within the group update.
   !> @ingroup mpp_domains_mod
   interface mpp_reset_group_update_field
      module procedure mpp_reset_group_update_field_r4
