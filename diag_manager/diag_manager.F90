@@ -1902,6 +1902,12 @@ END FUNCTION register_static_field
     REAL(kind=r4_kind), POINTER, DIMENSION(:,:,:) :: field_ptr_r4 !< field with lower bounds of 1, if r4
     REAL(kind=r8_kind), POINTER, DIMENSION(:,:,:) :: field_ptr_r8 !< field with lower bounds of 1, if r8
     LOGICAL :: any_found !< True if a value of the post counts towards count_0d
+    LOGICAL :: oor_found !< True if a value of the post is outside the valid range
+    LOGICAL :: mask_all !< True if the mask of the post does not mask any value
+    REAL :: oor_lower !< Lower end of the valid range
+    REAL :: oor_upper !< Upper end of the valid range
+    REAL :: oor_min !< Smallest value of the post that is not masked
+    REAL :: oor_max !< Largest value of the post that is not masked
     LOGICAL :: dev_post !< True if the data were posted from the device
     CHARACTER(len=128) :: reason !< Why a post from the device is not supported
 
@@ -2200,16 +2206,51 @@ END FUNCTION register_static_field
     ! Issue a warning if any value in field is outside the valid range
     IF ( input_fields(diag_field_id)%range_present ) THEN
        IF ( ISSUE_OOR_WARNINGS .OR. OOR_WARNINGS_FATAL ) THEN
-          WRITE (error_string, '("[",ES14.5E3,",",ES14.5E3,"]")')&
-               & input_fields(diag_field_id)%range(1:2)
-          WRITE (error_string1, '("(Min: ",ES14.5E3,", Max: ",ES14.5E3, ")")')&
-                  & MINVAL(field_out(f1:f2,f3:f4,ks:ke),MASK=oor_mask(f1:f2,f3:f4,ks:ke)),&
-                  & MAXVAL(field_out(f1:f2,f3:f4,ks:ke),MASK=oor_mask(f1:f2,f3:f4,ks:ke))
+          ! Look for a value outside the range in loops that can run on the device. Only if there is one, the
+          ! smallest and largest values are needed for the message.
+          oor_lower = input_fields(diag_field_id)%range(1)
+          oor_upper = input_fields(diag_field_id)%range(2)
+          oor_found = .FALSE.
           IF ( missvalue_present ) THEN
-             IF ( ANY(oor_mask(f1:f2,f3:f4,ks:ke) .AND.&
-                  &   ((field_out(f1:f2,f3:f4,ks:ke) < input_fields(diag_field_id)%range(1) .OR.&
-                  &     field_out(f1:f2,f3:f4,ks:ke) > input_fields(diag_field_id)%range(2)).AND.&
-                  &     field_out(f1:f2,f3:f4,ks:ke) .NE. missvalue)) ) THEN
+             !$omp target teams loop collapse(3) reduction(.or.:oor_found) map(tofrom: oor_found) if(dev_post)
+             DO k=ks, ke
+                DO j=f3, f4
+                   DO i=f1, f2
+                      IF ( oor_mask(i,j,k) .AND. (field_out(i,j,k) < oor_lower .OR. field_out(i,j,k) > oor_upper) &
+                           & .AND. field_out(i,j,k) .NE. missvalue ) oor_found = .TRUE.
+                   END DO
+                END DO
+             END DO
+          ELSE
+             !$omp target teams loop collapse(3) reduction(.or.:oor_found) map(tofrom: oor_found) if(dev_post)
+             DO k=ks, ke
+                DO j=f3, f4
+                   DO i=f1, f2
+                      IF ( oor_mask(i,j,k) .AND. (field_out(i,j,k) < oor_lower .OR. field_out(i,j,k) > oor_upper) ) &
+                           & oor_found = .TRUE.
+                   END DO
+                END DO
+             END DO
+          END IF
+          IF ( oor_found ) THEN
+             oor_min = HUGE(oor_min)
+             oor_max = -HUGE(oor_max)
+             !$omp target teams loop collapse(3) reduction(min:oor_min) reduction(max:oor_max) &
+             !$omp& map(tofrom: oor_min, oor_max) if(dev_post)
+             DO k=ks, ke
+                DO j=f3, f4
+                   DO i=f1, f2
+                      IF ( oor_mask(i,j,k) ) THEN
+                         oor_min = MIN(oor_min, field_out(i,j,k))
+                         oor_max = MAX(oor_max, field_out(i,j,k))
+                      END IF
+                   END DO
+                END DO
+             END DO
+             WRITE (error_string, '("[",ES14.5E3,",",ES14.5E3,"]")')&
+                  & input_fields(diag_field_id)%range(1:2)
+             WRITE (error_string1, '("(Min: ",ES14.5E3,", Max: ",ES14.5E3, ")")') oor_min, oor_max
+             IF ( missvalue_present ) THEN
                 ! <ERROR STATUS="WARNING/FATAL">
                 !   A value for <module_name> in field <field_name> (Min: <min_val>, Max: <max_val>)
                 !   is outside the range [<lower_val>,<upper_val>] and not equal to the missing
@@ -2223,11 +2264,7 @@ END FUNCTION register_static_field
                      &' is outside the range '//TRIM(error_string)//',&
                      & and not equal to the missing value.',&
                      &OOR_WARNING)
-             END IF
-          ELSE
-             IF ( ANY(oor_mask(f1:f2,f3:f4,ks:ke) .AND.&
-                  &   (field_out(f1:f2,f3:f4,ks:ke) < input_fields(diag_field_id)%range(1) .OR.&
-                  &    field_out(f1:f2,f3:f4,ks:ke) > input_fields(diag_field_id)%range(2))) ) THEN
+             ELSE
                 ! <ERROR STATUS="WARNING/FATAL">
                 !   A value for <module_name> in field <field_name> (Min: <min_val>, Max: <max_val>)
                 !   is outside the range [<lower_val>,<upper_val>].
@@ -2286,7 +2323,7 @@ END FUNCTION register_static_field
        ! The buffers of a field posted from the device live on the device: its first post copies the buffer there,
        ! and from then on the device copy holds the current values. count_0d stays on the host.
        IF ( dev_post ) THEN
-          reason = device_post_unsupported(diag_field_id, out_num, PRESENT(mask), numthreads, active_omp_level)
+          reason = device_post_unsupported(diag_field_id, out_num, numthreads, active_omp_level)
           IF ( LEN_TRIM(reason) > 0 ) CALL error_mesg('diag_manager_mod::send_data', 'module/output_field '//&
                & TRIM(input_fields(diag_field_id)%module_name)//'/'//TRIM(output_fields(out_num)%output_name)//&
                & ' cannot be posted from the device: '//TRIM(reason), FATAL)
@@ -2857,17 +2894,32 @@ END FUNCTION register_static_field
 !$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
 
                 ELSE ! missing value NOT present
-                   IF (   (.NOT.ALL(mask(f1:f2,f3:f4,ks:ke)) .AND. mpp_pe() .EQ. mpp_root_pe()).AND.&
-                        &  .NOT.input_fields(diag_field_id)%issued_mask_ignore_warning ) THEN
-                      ! <ERROR STATUS="WARNING">
-                      !   Mask will be ignored since missing values were not specified for field <field_name>
-                      !   in module <module_name>
-                      ! </ERROR>
-                      CALL error_mesg('diag_manager_mod::send_data_3d',&
-                           & 'Mask will be ignored since missing values were not specified for field '//&
-                           & trim(input_fields(diag_field_id)%field_name)//' in module '//&
-                           & trim(input_fields(diag_field_id)%module_name), WARNING)
-                      input_fields(diag_field_id)%issued_mask_ignore_warning = .TRUE.
+                   ! The root PE warns once. The mask is only looked at if a warning could be issued, so that a post
+                   ! from the device needs the reduction only then.
+                   IF ( mpp_pe() .EQ. mpp_root_pe() ) THEN
+                      IF ( .NOT.input_fields(diag_field_id)%issued_mask_ignore_warning ) THEN
+                         mask_all = .TRUE.
+                         !$omp target teams loop collapse(3) reduction(.and.:mask_all) &
+                         !$omp& map(tofrom: mask_all) if(dev_post)
+                         DO k=ks, ke
+                            DO j=f3, f4
+                               DO i=f1, f2
+                                  IF ( .NOT.mask(i,j,k) ) mask_all = .FALSE.
+                               END DO
+                            END DO
+                         END DO
+                         IF ( .NOT.mask_all ) THEN
+                            ! <ERROR STATUS="WARNING">
+                            !   Mask will be ignored since missing values were not specified for field <field_name>
+                            !   in module <module_name>
+                            ! </ERROR>
+                            CALL error_mesg('diag_manager_mod::send_data_3d',&
+                                 & 'Mask will be ignored since missing values were not specified for field '//&
+                                 & trim(input_fields(diag_field_id)%field_name)//' in module '//&
+                                 & trim(input_fields(diag_field_id)%module_name), WARNING)
+                            input_fields(diag_field_id)%issued_mask_ignore_warning = .TRUE.
+                         END IF
+                      END IF
                    END IF
                    IF ( need_compute ) THEN
                       IF (numthreads>1 .AND. phys_window) then
@@ -2975,17 +3027,25 @@ END FUNCTION register_static_field
                                  & field_out(f1:f2,f3:f4,ks:ke)*weight1
                          END IF
                       ELSE
-!$OMP CRITICAL
-                         IF ( pow_value /= 1 ) THEN
-                            output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) =&
-                                 & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) +&
-                                 & (field_out(f1:f2,f3:f4,ks:ke)*weight1)**(pow_value)
-                         ELSE
-                            output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) =&
-                                 & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) +&
-                                 & field_out(f1:f2,f3:f4,ks:ke)*weight1
-                         END IF
-!$OMP END CRITICAL
+! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
+!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
+                         ASSOCIATE (buf => output_fields(out_num)%buffer)
+                         !$omp target teams loop collapse(3) if(dev_post)
+                         DO k=ks, ke
+                            DO j=js, je
+                               DO i=is, ie
+                                  IF ( pow_value /= 1 ) THEN
+                                     buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) +&
+                                          & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                  ELSE
+                                     buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) +&
+                                          & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                  END IF
+                               END DO
+                            END DO
+                         END DO
+                         END ASSOCIATE
+!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
                       END IF
                    END IF
 !$OMP CRITICAL
@@ -3874,12 +3934,11 @@ END FUNCTION register_static_field
 
   !> @brief Why an output field cannot be updated from a send_data post from the OpenMP device, or '' if it can.
   !! Posts from the device cover time averages (also rms, pow and diurnal), sums, maxima and minima and
-  !! instantaneous values over the full field, with an rmask or a logical mask and missing value, from one thread.
-  FUNCTION device_post_unsupported(diag_field_id, out_num, mask_present, numthreads, active_omp_level) &
-       & RESULT(reason)
+  !! instantaneous values over the full field, with an rmask or a logical mask (with or without a missing value)
+  !! and with a valid range, from one thread.
+  FUNCTION device_post_unsupported(diag_field_id, out_num, numthreads, active_omp_level) RESULT(reason)
     INTEGER, INTENT(in) :: diag_field_id    !< The input field
     INTEGER, INTENT(in) :: out_num          !< One of its output fields
-    LOGICAL, INTENT(in) :: mask_present     !< True if a logical mask was passed
     INTEGER, INTENT(in) :: numthreads       !< Number of OpenMP threads of the caller
     INTEGER, INTENT(in) :: active_omp_level !< OpenMP nesting level of the caller
     CHARACTER(len=128) :: reason            !< Why the field cannot be updated, or ''
@@ -3889,9 +3948,6 @@ END FUNCTION register_static_field
     IF ( debug_diag_manager ) reason = 'debug_diag_manager is not supported'
     IF ( numthreads /= 1 .OR. active_omp_level > 1 ) reason = 'posts from OpenMP threads are not supported'
     IF ( input_fields(diag_field_id)%mask_variant ) reason = 'mask_variant is not supported'
-    IF ( input_fields(diag_field_id)%range_present ) reason = 'a valid range is not supported'
-    IF ( mask_present .AND. .NOT.input_fields(diag_field_id)%missing_value_present ) &
-       & reason = 'a mask on a field without a missing value is not supported'
     IF ( output_fields(out_num)%local_output ) reason = 'regional output is not supported'
     IF ( output_fields(out_num)%reduced_k_range ) reason = 'output on a reduced k range is not supported'
   END FUNCTION device_post_unsupported

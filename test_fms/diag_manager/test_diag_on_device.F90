@@ -24,7 +24,8 @@
 !! 3-d and 2-d data with halos, an r4 field without halos, rmask (including one passed through a
 !! pointer whose lower bound is 0), values equal to the missing value, fields without a missing value,
 !! weighted time means, time maxima and minima, sums, rms, powers, diurnal means, instantaneous values, and a
-!! static field. Four more fields are
+!! static field. Four fields have a valid range that some values are outside of, and two have a logical
+!! mask without a missing value, so that the warnings of send_data are made. Four more fields are
 !! computed and kept on the host only, with host-only masks (an rmask or a logical mask, 2-d and 3-d). They are
 !! posted with the same on_device, so that send_data has to copy them to the device for the post.
 program test_diag_on_device
@@ -53,6 +54,8 @@ program test_diag_on_device
   integer :: id_x, id_y, id_z         !< Axis ids
   integer :: id_t3, id_u3, id_t2, id_u2, id_f4, id_static !< Field ids
   integer :: id_h3, id_h2, id_l3, id_l2 !< Ids of the fields that are only on the host
+  integer :: id_g3, id_g2             !< Ids of the fields with a valid range that some values are outside of
+  integer :: id_w3, id_w2             !< Ids of the fields with a logical mask but without a missing value
   real(r8_kind), allocatable, target :: t3(:,:,:)   !< 3-d data with halos
   real(r8_kind), allocatable, target :: u3(:,:,:)   !< 3-d data with halos and a lower-bound-0 rmask
   real(r8_kind), allocatable, target :: t2(:,:)     !< 2-d data with halos and an rmask
@@ -109,6 +112,16 @@ program test_diag_on_device
   id_h2 = register_diag_field('test_mod', 'h2', (/id_x, id_y/), Time, 'h2', 'none', missing_value=missing)
   id_l3 = register_diag_field('test_mod', 'l3', (/id_x, id_y, id_z/), Time, 'l3', 'none', missing_value=missing)
   id_l2 = register_diag_field('test_mod', 'l2', (/id_x, id_y/), Time, 'l2', 'none', missing_value=missing)
+  ! Valid ranges that the data are partly outside of, so that every post has out of range values. One field has
+  ! a missing value and one has not
+  id_g3 = register_diag_field('test_mod', 'g3', (/id_x, id_y, id_z/), Time, 'g3', 'none', missing_value=missing, &
+                              range=(/-0.9_r8_kind, 0.9_r8_kind/))
+  id_g2 = register_diag_field('test_mod', 'g2', (/id_x, id_y/), Time, 'g2', 'none', &
+                              range=(/-1.0_r8_kind, 100.0_r8_kind/))
+  ! Fields that are posted with a logical mask, which is ignored because there is no missing value. w3 also has a range.
+  id_w3 = register_diag_field('test_mod', 'w3', (/id_x, id_y, id_z/), Time, 'w3', 'none', &
+                              range=(/-1.5_r8_kind, 1.5_r8_kind/))
+  id_w2 = register_diag_field('test_mod', 'w2', (/id_x, id_y/), Time, 'w2', 'none')
   id_static = register_static_field('test_mod', 'static', (/id_x, id_y/), 'static', 'none', &
                                     missing_value=missing)
 
@@ -200,6 +213,14 @@ program test_diag_on_device
     used = send_data(id_l3, l3, Time, is_in=isc-isd+1, js_in=jsc-jsd+1, ks_in=1, ie_in=iec-isd+1, &
                      je_in=jec-jsd+1, ke_in=nz, mask=lmask3, weight=weight, on_device=on_device)
     used = send_data(id_l2, l2, Time, is_in=isc-isd+1, ie_in=iec-isd+1, js_in=jsc-jsd+1, je_in=jec-jsd+1, &
+                     mask=lmask2, weight=weight, on_device=on_device)
+    used = send_data(id_g3, t3, Time, is_in=isc-isd+1, js_in=jsc-jsd+1, ks_in=1, ie_in=iec-isd+1, &
+                     je_in=jec-jsd+1, ke_in=nz, rmask=mask3, weight=weight, on_device=on_device)
+    used = send_data(id_g2, t2, Time, is_in=isc-isd+1, ie_in=iec-isd+1, js_in=jsc-jsd+1, je_in=jec-jsd+1, &
+                     on_device=on_device)
+    used = send_data(id_w3, h3, Time, is_in=isc-isd+1, js_in=jsc-jsd+1, ks_in=1, ie_in=iec-isd+1, &
+                     je_in=jec-jsd+1, ke_in=nz, mask=lmask3, weight=weight, on_device=on_device)
+    used = send_data(id_w2, h2, Time, is_in=isc-isd+1, ie_in=iec-isd+1, js_in=jsc-jsd+1, je_in=jec-jsd+1, &
                      mask=lmask2, weight=weight, on_device=on_device)
   enddo
 

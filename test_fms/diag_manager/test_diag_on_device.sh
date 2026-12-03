@@ -20,9 +20,10 @@
 
 # Checks that send_data with on_device=.true. gives the same output as posting the same data from
 # the host, for the old diag_manager, for time means, sums, rms, powers, diurnal means, maxima, minima and
-# instantaneous values. Some of the fields are only on the host, so that send_data has to copy them to the
-# device. Without an OpenMP device both runs use the host. It also checks that on_device is ignored when
-# OpenMP target regions run on the host (OMP_TARGET_OFFLOAD=disabled).
+# instantaneous values, with valid ranges and with masks on fields without a missing value (the warnings
+# have to be the same, and fatal if the host's are). Some of the fields are only on the host, so that send_data
+# has to copy them to the device. Without an OpenMP device both runs use the host. It also checks that on_device
+# is ignored when OpenMP target regions run on the host (OMP_TARGET_OFFLOAD=disabled).
 
 # Set common test settings.
 . ../test-lib.sh
@@ -85,6 +86,16 @@ for spec in dev_sum:sum:"$all_fields" dev_rms:rms:"$all_fields" dev_pow:pow3:"t3
   done
 done
 
+# Fields with a valid range that the data are partly outside of (g3, g2, w3), and fields with a mask but no missing
+# value (w3, w2), in every file.
+for spec in dev_mean:.true. dev_inst:.false. dev_max:'"max"' dev_min:'"min"' dev_sum:'"sum"' dev_rms:'"rms"' \
+            dev_pow:'"pow3"' dev_diur:'"diurnal4"'; do
+  file=${spec%%:*} ; method=${spec#*:}
+  for f in g3 g2 w3 w2; do
+    echo "\"test_mod\", \"$f\", \"$f\", \"$file\", \"all\", $method, \"none\", 2" >> diag_table
+  done
+done
+
 for mode in host device host_nodev device_nodev; do
   rm -rf $mode ; mkdir $mode
   cp diag_table $mode/
@@ -106,6 +117,27 @@ test_expect_success "device and host output are identical" '
   done
   test $n -ge 8
 '
+test_expect_success "device and host warnings are identical" '
+  grep -q "is outside the range" host/warnfile.000000.out &&
+  grep -q "Mask will be ignored" host/warnfile.000000.out &&
+  cmp host/warnfile.000000.out device/warnfile.000000.out
+'
+test_expect_success "an out of range value is fatal on the device if the host is" '
+  for mode in host device; do
+    rm -rf fatal_$mode ; mkdir fatal_$mode
+    cp diag_table fatal_$mode/
+    if test $mode = device ; then dev=.true. ; else dev=.false. ; fi
+    printf "&test_diag_on_device_nml\n on_device = $dev\n/\n&diag_manager_nml\n oor_warnings_fatal = .true.\n/\n" \
+      > fatal_$mode/input.nml
+    if (cd fatal_$mode && mpirun -n 1 ../../test_diag_on_device > out.txt 2>&1) ; then exit 1 ; fi
+    grep -q "is outside the range" fatal_$mode/out.txt || exit 1
+  done
+  # The text of the message is the same
+  for mode in host device; do
+    grep "is outside the range" fatal_$mode/out.txt | head -1 > fatal_$mode/msg.txt
+  done
+  cmp fatal_host/msg.txt fatal_device/msg.txt
+'
 
 export OMP_TARGET_OFFLOAD=disabled
 test_expect_success "send_data from the host, target regions on the host" '
@@ -122,5 +154,6 @@ test_expect_success "output with on_device ignored is identical to host output" 
     n=$((n+1))
   done
   test $n -ge 8
+  cmp host_nodev/warnfile.000000.out device_nodev/warnfile.000000.out
 '
 test_done
