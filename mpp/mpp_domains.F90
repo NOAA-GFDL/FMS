@@ -1316,7 +1316,7 @@ module mpp_domains_mod
   !! of fields within the same domain decomposition.
   !!
   !! All fields that need to be updated should be added to the group update structure before starting the update. Once
-  !! an update is performed, no additional fields can be added until the current update is completed. 
+  !! an update is performed, no additional fields can be added to the type.
   !!
   !! After adding all necessary fields via one or more calls to this interface, the group update type is then used
   !! in @ref mpp_start_group_update to start the non-blocking update process, followed by
@@ -1335,8 +1335,8 @@ module mpp_domains_mod
      module procedure mpp_create_group_update_r8_v
   end interface mpp_create_group_update
 
-  !> Performs a group update for the specified data type. A group update is used to update multiple fields of a domain simultaneously.
-  !! These fields must be added to the group update structure before starting the update via the
+  !> Performs a group update for the specified data type. A group update is used to update multiple fields of a domain
+  !! simultaneously. These fields must be added to the group update structure before starting the update via the
   !! @ref mpp_create_group_update interface.
   !! This is a blocking operation that updates all fields added to the group update structure.
   !> @ingroup mpp_domains_mod
@@ -1377,10 +1377,9 @@ module mpp_domains_mod
   !! as the corresponding array that was added via @ref mpp_create_group_update.
   !!
   !! Each call to this routine will reset the next field in the group update type, in the order added. Once a group
-  !! update is started, the next field updated by this routine will reset to the first field added. The internally
-  !! tracked next field index is maintained internally and automatically wraps around to the first field after
-  !! reaching the last one. The scalar and vector next field index are tracked separately, ensuring that scalar
-  !! and vector fields are updated in the correct order within the group update.
+  !! update is started, the next field updated by this routine will reset to the first field added.
+  !! The scalar and vector next field index are tracked separately, ensuring that scalar
+  !! and vector fields are updated in the correct order within the group update type.
   !> @ingroup mpp_domains_mod
   interface mpp_reset_group_update_field
      module procedure mpp_reset_group_update_field_r4
@@ -1531,10 +1530,9 @@ module mpp_domains_mod
 ! for adjoint update
 !--------------------------------------------------------------
 
-  !> This interfaces updates the halo region with updated adjoint data.
-  !! This is typically called after @ref mpp_update_domains to update the local halo regions with
-  !! the updated halo points that have been updated on neighboring PEs.
-  !!
+  !> Applies the adjoint of @ref mpp_update_domains.
+  !! Sends adjoint contributions from halo points back to the PEs that own the corresponding values
+  !! and accumulates the received contributions into the corresponding local source points.
   !> @ingroup mpp_domains_mod
   interface mpp_update_domains_ad
      module procedure mpp_update_domains_ad_2D_r8_2d
@@ -1686,7 +1684,8 @@ module mpp_domains_mod
   end interface
 
 !> Reorganizes global arrays in a given domain decomposition.<br>
-!! Given two domain decompoisitons, takes a field defined on the first domain and redistributes it as an equivalent field within the second domain.
+!! Given two domain decompoisitons, takes a field defined on the first domain and redistributes it as an equivalent
+!! field within the second domain.
 !! \e MPP_TYPE_can be of type \e integer, \e complex, or \e real;
 !! of 4-byte or 8-byte kind; of rank up to 5.
 !! <br>Example usage:

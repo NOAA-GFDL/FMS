@@ -28,9 +28,10 @@ subroutine MPP_CREATE_GROUP_UPDATE_(group, field, domain, flags, position, whalo
   type(mpp_group_update_type), intent(inout) :: group
   MPP_TYPE_,        intent(inout), target :: field(..)
   type(domain2D),   intent(inout)        :: domain
-  integer,          intent(in), optional :: flags !< Flags to modify the update behavior (eg. WUPDATE, EUPDATE, NUPDATE, SUPDATE, EDGE_ONLY)
-  integer,          intent(in), optional :: position !< Position of the domains grid (eg. CENTER, NINETY, MINUS_NINETY)
-  integer,          intent(in), optional :: whalo, ehalo, shalo, nhalo ! specify halo region to be updated.
+  integer,          intent(in), optional :: flags !< Flags to modify the update behavior
+                                                  !! (eg. WUPDATE, EUPDATE, NUPDATE, SUPDATE, EDGE_ONLY)
+  integer,          intent(in), optional :: position !< Position of the domains grid (eg. CENTER, EAST, NORTH, WEST)
+  integer,          intent(in), optional :: whalo, ehalo, shalo, nhalo !< specify halo region to be updated.
   integer,          intent(in), optional :: xdim, ydim !< Domain-decomposed dimensions. If not specified, it is assumed
                                                        !! that the first two dimensions are x and y respectively.
 
@@ -179,9 +180,11 @@ subroutine MPP_CREATE_GROUP_UPDATE_V_( group, fieldx, fieldy, domain, flags, gri
   type(mpp_group_update_type), intent(inout) :: group
   MPP_TYPE_,        intent(inout), target :: fieldx(..), fieldy(..)
   type(domain2D),   intent(inout)        :: domain
-  integer,          intent(in), optional :: flags !< Flags to modify the update behavior (eg. WUPDATE, EUPDATE, NUPDATE, SUPDATE, EDGE_ONLY)
-  integer,          intent(in), optional :: gridtype !< Type of grid (ie. AGRID, BGRID_NE, BGRID_SW, CGRID_NE, CGRID_SW, DGRID_NE, DGRID_SW) 
-  integer,          intent(in), optional :: whalo, ehalo, shalo, nhalo ! specify halo region to be updated.
+  integer,          intent(in), optional :: flags !< Flags to modify the update behavior (eg. WUPDATE, EUPDATE,
+                                                  !! NUPDATE, SUPDATE, EDGE_ONLY)
+  integer,          intent(in), optional :: gridtype !< Type of grid (ie. AGRID, BGRID_NE, BGRID_SW, CGRID_NE,
+                                                     !! CGRID_SW, DGRID_NE, DGRID_SW)
+  integer,          intent(in), optional :: whalo, ehalo, shalo, nhalo !< specify halo region to be updated.
   integer,          intent(in), optional :: xdim, ydim !< Domain-decomposed dimensions. If not specified, it is assumed
                                                        !! that the first two dimensions are x and y respectively.
 
