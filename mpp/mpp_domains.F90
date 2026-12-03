@@ -18,28 +18,19 @@
 !-----------------------------------------------------------------------
 !> @defgroup mpp_domains_mod mpp_domains_mod
 !> @ingroup mpp
-!> @brief Domain decomposition and domain update for message-passing codes
 !> @author V. Balaji SGI/GFDL Princeton University
-!!
-!>  A set of simple calls for domain
-!!  decomposition and domain updates on rectilinear grids. It requires the
-!!  module mpp.F90, upon which it is built.\n
-!!  Scalable implementations of finite-difference codes are generally
-!!  based on decomposing the model domain into subdomains that are
-!!  distributed among processors. These domains will then be obliged to
-!!  exchange data at their boundaries if data dependencies are merely
-!!  nearest-neighbour, or may need to acquire information from the global
-!!  domain if there are extended data dependencies, as in the spectral
-!!  transform. The domain decomposition is a key operation in the
-!!  development of parallel codes.\n
-!!\n
-!! mpp_domains_mod provides a domain decomposition and domain
-!! update API for rectilinear grids, built on top of the mpp_mod API for message passing.
-!! Features of mpp_domains_mod include:\n
-!!\n
-!! Simple, minimal API, with free access to underlying API for more complicated stuff.\n
-!!\n
-!! Design toward typical use in climate/weather CFD codes.\n
+!> A set of calls for domain decomposition and domain updates on rectilinear grids.
+!! It builds upon the module mpp.F90, which handles communication between processes.
+!! Scalable implementations of finite-difference codes are generally
+!! based on decomposing the model domain into subdomains that are
+!! distributed among processors. These domains will then be obliged to
+!! exchange data at their boundaries if data dependencies are merely
+!! nearest-neighbour, or may need to acquire information from the global
+!! domain if there are extended data dependencies, as in the spectral
+!! transform. The domain decomposition is a key operation in the
+!! development of parallel codes. This module handles such operations via
+!! a set of interfaces and routines for typical domain decompositions used by climate/weather models,
+!! as well as defining derived types (domain2d) to encapuslate the data required to perform such operations.
 !!
 !> @par[Domains]
 !! It is assumed that domain decomposition will mainly be in 2
@@ -450,7 +441,6 @@ module mpp_domains_mod
      type(overlap_type), pointer :: send(:) => NULL()
      type(overlap_type), pointer :: recv(:) => NULL()
      type(nestSpec),     pointer :: next => NULL()
-
   end type nestSpec
 
   !> @brief domain with nested fine and course tiles
@@ -573,7 +563,12 @@ module mpp_domains_mod
      integer                         :: nfields
   end type nonblock_type
 
-  !> used for updates on a group
+  !> Used to do a combined halo update of multiple fields within the same domain.
+  !! Scalar or vector fields can be added to this type via @ref mpp_create_group_update.
+  !! The max number of fields is controlled via MAX_DOMAIN_FIELDS in mpp_parameter_mod.
+  !! Supports blocking (@ref mpp_do_group_update) and non-blocking (@ref mpp_start_group_update
+  !! and @ref mpp_complete_group_update) communication.
+  !!
   !> @ingroup mpp_domains_mod
   type :: mpp_group_update_type
      private
@@ -801,8 +796,9 @@ module mpp_domains_mod
   !! @param [inout] domain Holds the resulting domain decomposition.
   !! @param pelist List of PEs to which the domains are to be assigned.
   !! @param flags An optional flag to pass additional information
-  !! about the desired domain topology. Useful flags in a 1D decomposition
-  !! include <TT>GLOBAL_DATA_DOMAIN</TT> and
+  !! about the desired domain topology, which in turn affects where the updates are performed.
+  !! Useful flags in a 1D decomposition include:
+  !! <TT>GLOBAL_DATA_DOMAIN</TT> and
   !! <TT>CYCLIC_GLOBAL_DOMAIN</TT>. Flags are integers: multiple flags may
   !! be added together. The flag values are public parameters available by
   !! use association.
@@ -914,7 +910,7 @@ module mpp_domains_mod
      module procedure mpp_define_null_domain2D
   end interface
 
-  !> Copy 1D or 2D domain
+  !> Copy fields from a 1D or 2D domain type into a new domain type
   !> @param domain_in Input domain to get read
   !> @param domain_out Output domain to get written to
   !> @ingroup mpp_domains_mod
@@ -1315,8 +1311,20 @@ module mpp_domains_mod
      module procedure mpp_complete_do_update_i4_3d
   end interface
 
-  !> Constructor for the @ref mpp_group_update_type which is
-  !! then used with @ref mpp_start_group_update
+  !> Takes either an uninitialized or existing @ref mpp_group_update_type and prepares it for use by
+  !! adding the specified domain decomposed field. This is the first step in performing a combined update for a group
+  !! of fields within the same domain decomposition.
+  !!
+  !! All fields that need to be updated should be added to the group update structure before starting the update. Once
+  !! an update is performed, no additional fields can be added to the type.
+  !!
+  !! After adding all necessary fields via one or more calls to this interface, the group update type is then used
+  !! in @ref mpp_start_group_update to start the non-blocking update process, followed by
+  !! @ref mpp_complete_group_update to complete it. Alternatively, a blocking update can be performed using
+  !! @ref mpp_do_group_update.
+  !!
+  !! This interface supports scalar fields (ie. one value per grid cell) and vector fields
+  !! (ie. two x/y values per grid cell) for fields containing real(kind=4) and real(kind=8) data types.
   !!
   !> @param
   !> @ingroup mpp_domains_mod
@@ -1327,14 +1335,20 @@ module mpp_domains_mod
      module procedure mpp_create_group_update_r8_v
   end interface mpp_create_group_update
 
+  !> Performs a group update for the specified data type. A group update is used to update multiple fields of a domain
+  !! simultaneously. These fields must be added to the group update structure before starting the update via the
+  !! @ref mpp_create_group_update interface.
+  !! This is a blocking operation that updates all fields added to the group update structure.
   !> @ingroup mpp_domains_mod
   interface mpp_do_group_update
      module procedure mpp_do_group_update_r4
      module procedure mpp_do_group_update_r8
   end interface mpp_do_group_update
 
-  !> Starts non-blocking group update
-  !! Must be followed up with a call to @ref mpp_complete_group_update
+  !> Starts non-blocking group update. A group update is used to update multiple fields of a domain simultaneously.
+  !! These fields must be added to the group update structure before starting the update via the
+  !! @ref mpp_create_group_update interface.
+  !! This routine must be followed up with a call to @ref mpp_complete_group_update
   !! @ref mpp_group_update_type can be created with @ref mpp_create_group_update
   !!
   !> @param[inout] type(mpp_group_update_type) group type created for group update
@@ -1345,8 +1359,9 @@ module mpp_domains_mod
      module procedure mpp_start_group_update_r8
   end interface mpp_start_group_update
 
-  !> Completes a pending non-blocking group update
-  !! Must follow a call to @ref mpp_start_group_update
+  !> Completes a pending non-blocking group update. A group update is used to update multiple fields of a domain
+  !! simultaneously.
+  !! Must follow a call to @ref mpp_start_group_update.
   !!
   !> @param[inout] type(mpp_group_update_type) group
   !> @param[inout] type(domain2D) domain
@@ -1357,6 +1372,14 @@ module mpp_domains_mod
      module procedure mpp_complete_group_update_r8
   end interface mpp_complete_group_update
 
+  !> Resets a field to use a different array within the group update type. Allows for reusing an existing group
+  !! update type for different data, but each array must be the same shape
+  !! as the corresponding array that was added via @ref mpp_create_group_update.
+  !!
+  !! Each call to this routine will reset the next field in the group update type, in the order added. Once a group
+  !! update is started, the next field updated by this routine will reset to the first field added.
+  !! The scalar and vector next field index are tracked separately, ensuring that scalar
+  !! and vector fields are updated in the correct order within the group update type.
   !> @ingroup mpp_domains_mod
   interface mpp_reset_group_update_field
      module procedure mpp_reset_group_update_field_r4
@@ -1506,7 +1529,10 @@ module mpp_domains_mod
 !--------------------------------------------------------------
 ! for adjoint update
 !--------------------------------------------------------------
-  !> Similar to @ref mpp_update_domains , updates adjoint domains
+
+  !> Applies the adjoint of @ref mpp_update_domains.
+  !! Sends adjoint contributions from halo points back to the PEs that own the corresponding values
+  !! and accumulates the received contributions into the corresponding local source points.
   !> @ingroup mpp_domains_mod
   interface mpp_update_domains_ad
      module procedure mpp_update_domains_ad_2D_r8_2d
@@ -1576,10 +1602,10 @@ module mpp_domains_mod
      module procedure mpp_pass_SG_to_UG_l4_3d
   end interface
 
-  !> Passes a data field from a structured grid to an unstructured grid
+  !> Passes a data field from a unstructured grid to an structured grid
   !! <br>Example usage:
   !!
-  !!            call mpp_pass_SG_to_UG(SG_domain, field_SG, field_UG)
+  !!            call mpp_pass_UG_to_SG(domain, field_SG, field_UG)
   !> @ingroup mpp_domains_mod
   interface mpp_pass_UG_to_SG
      module procedure mpp_pass_UG_to_SG_r8_2d
@@ -1592,11 +1618,7 @@ module mpp_domains_mod
      module procedure mpp_pass_UG_to_SG_l4_3d
   end interface
 
-  !> Passes a data field from a unstructured grid to an structured grid
-  !! <br>Example usage:
-  !!
-  !!            call mpp_pass_UG_to_SG(UG_domain, field_UG, field_SG)
-  !!
+  !> Private routine to perform the update of adjoint data across the halo regions.
   !> @ingroup mpp_domains_mod
   interface mpp_do_update_ad
      module procedure mpp_do_update_ad_r8_3d
@@ -1661,8 +1683,9 @@ module mpp_domains_mod
      module procedure mpp_do_get_boundary_ad_r4_3dv
   end interface
 
-!> Reorganization of distributed global arrays.<br>
-!! \e mpp_redistribute is used to reorganize a distributed array.
+!> Reorganizes global arrays in a given domain decomposition.<br>
+!! Given two domain decompoisitons, takes a field defined on the first domain and redistributes it as an equivalent
+!! field within the second domain.
 !! \e MPP_TYPE_can be of type \e integer, \e complex, or \e real;
 !! of 4-byte or 8-byte kind; of rank up to 5.
 !! <br>Example usage:
@@ -2127,7 +2150,7 @@ module mpp_domains_mod
      module procedure mpp_get_neighbor_pe_2d
   end interface
 
-  !> Equality/inequality operators for domaintypes. <br>
+  !> Equality operator for domain (domain1D, domain2D) types. <br>
   !!
   !! <br>The module provides public operators to check for
   !! equality/inequality of domaintypes, e.g:<br>
@@ -2315,8 +2338,7 @@ module mpp_domains_mod
      module procedure check_data_size_2d
   end interface
 
-  !> Nullify domain list. This interface is needed in mpp_domains_test.
-  !! 1-D case can be added in if needed.
+  !> Nullify each domain type in an array.
   !! <br>Example usage:
   !!
   !!                    call mpp_nullify_domain_list(domain)
