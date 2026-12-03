@@ -324,7 +324,9 @@ program test_diag_diurnal
 
     logical, allocatable :: buffer(:,:,:,:)
 
-    allocate(buffer(is:ie, js:je, 1:k, 1:l))
+    !< The lower bounds are 1, which is what a standard conforming compiler gives to a variable that is assigned
+    !! the result (nvfortran keeps the bounds of the result)
+    allocate(buffer(1:ie-is+1, 1:je-js+1, 1:k, 1:l))
     buffer = .True.
   end function allocate_logical_mask
 
@@ -340,7 +342,9 @@ program test_diag_diurnal
     integer, intent(in) :: l  !< Number of points in the 5th dimension
     real(kind=r8_kind), allocatable :: buffer(:,:,:,:)
 
-    allocate(buffer(is:ie, js:je, 1:k, 1:l))
+    !< The lower bounds are 1, which is what a standard conforming compiler gives to a variable that is assigned
+    !! the result (nvfortran keeps the bounds of the result)
+    allocate(buffer(1:ie-is+1, 1:je-js+1, 1:k, 1:l))
     buffer = 1.0_r8_kind
   end function allocate_real_mask
 
