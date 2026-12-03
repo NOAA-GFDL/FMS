@@ -1177,6 +1177,11 @@ END FUNCTION register_static_field
 
        ! Reset to false in register_field if this is not static
        output_fields(out_num)%static = .TRUE.
+       ! A static field is not output on a schedule, but send_data compares its last_output with the time of the
+       ! post and skips the post if it is later, so the times must not be left undefined.
+       output_fields(out_num)%last_output = set_time(0, 0)
+       output_fields(out_num)%next_output = set_time(0, 0)
+       output_fields(out_num)%next_next_output = set_time(0, 0)
        ! check if time average is true for static field
        IF ( .NOT.dynamic1 .AND. output_fields(out_num)%time_ops ) THEN
           WRITE (msg,'(a,"/",a)') TRIM(module_name), TRIM(field_name)
