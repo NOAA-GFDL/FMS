@@ -1162,22 +1162,27 @@ module fms_diag_axis_object_mod
     integer :: global_idx(2)  !< Indices of the "global" domain
     integer :: starting_index !< starting index of the subregion
     integer :: ending_index   !< ending index of the subregion
+    integer :: corner_idx(4)  !< Corner indices of the subregion for this direction
 
     call parent_axis%get_compute_domain(compute_idx, write_on_this_pe, tile_number=subRegion%tile)
     if (.not. write_on_this_pe) return
 
+    !< The corners are copied to a typed array because nvfortran does not pass a section of a polymorphic
+    !! array correctly to a class(*) dummy
+    corner_idx = diag_null
+    select type(corners=> subRegion%corners)
+    type is (integer(kind=i4_kind))
+      corner_idx = corners(:,is_x_or_y)
+    end select
+
     !< Determine if the PE's compute domain is inside the subRegion
     !! If it is get the starting and ending indices for that PE
-    call parent_axis%get_indices(compute_idx, subRegion%corners(:,is_x_or_y), starting_index, ending_index, &
-      write_on_this_pe)
+    call parent_axis%get_indices(compute_idx, corner_idx, starting_index, ending_index, write_on_this_pe)
 
     if (.not. write_on_this_pe) return
 
-    select type(corners=> subRegion%corners)
-    type is (integer(kind=i4_kind))
-      global_idx(1) = minval(corners(:,is_x_or_y))
-      global_idx(2) = maxval(corners(:,is_x_or_y))
-    end select
+    global_idx(1) = minval(corner_idx)
+    global_idx(2) = maxval(corner_idx)
 
     !< If it made it to this point, the current PE is in the subRegion!
     call define_new_axis(diag_axis, parent_axis, naxis, parent_axis%axis_id, &
