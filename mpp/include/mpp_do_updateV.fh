@@ -920,6 +920,7 @@
                if( .NOT. domain%symmetry ) is = is - 1
                do i = is ,ie, midpoint
                   if( isd.LE.i .AND. i.LE.ied+shift )then
+                     if(.NOT.fold_point_is_updated(domain, i, j, shift, shift, recv)) cycle
                      do l=1,l_size
                         ptr_fieldx = f_addrsx(l, 1)
                         ptr_fieldy = f_addrsy(l, 1)
@@ -936,7 +937,7 @@
             ! other half may have the wrong sign
             !off west edge, when update north or west direction
             j = domain%y(1)%global%begin+shift-1
-            if ( recv(4) ) then
+            if(fold_point_is_updated(domain, isd, j, merge(shift,0,gridtype == BGRID_NE), shift, recv)) then
                select case(gridtype)
                case(BGRID_NE)
                   is = domain%x(1)%global%begin
@@ -975,7 +976,9 @@
 
             !off east edge
             is = domain%x(1)%global%end
-            if(domain%x(1)%cyclic .AND. is.LT.ied .AND. recv(2))then
+            if(domain%x(1)%cyclic .AND. is.LT.ied .AND. &
+               fold_point_is_updated(domain, ied+merge(shift,0,gridtype == BGRID_NE), j, &
+                                     merge(shift,0,gridtype == BGRID_NE), shift, recv))then
                ie = ied
                is = is + 1
                select case(gridtype)
@@ -1021,6 +1024,7 @@
                if( .NOT. domain%symmetry ) js = js - 1
                do j = js ,je, midpoint
                   if( jsd.LE.j .AND. j.LE.jed+shift )then
+                     if(.NOT.fold_point_is_updated(domain, i, j, shift, shift, recv)) cycle
                      do l=1,l_size
                         ptr_fieldx = f_addrsx(l, 1)
                         ptr_fieldy = f_addrsy(l, 1)
@@ -1037,7 +1041,7 @@
             ! other half may have the wrong sign
             !off south edge, when update south or west direction
             i = domain%x(1)%global%begin+shift-1
-            if ( recv(4) ) then
+            if(fold_point_is_updated(domain, i, jsd, shift, merge(shift,0,gridtype == BGRID_NE), recv)) then
                select case(gridtype)
                case(BGRID_NE)
                   js = domain%y(1)%global%begin
@@ -1076,7 +1080,9 @@
 
             !off north edge
             js = domain%y(1)%global%end
-            if(domain%y(1)%cyclic .AND. js.LT.jed .AND. recv(6))then
+            if(domain%y(1)%cyclic .AND. js.LT.jed .AND. &
+               fold_point_is_updated(domain, i, jed+merge(shift,0,gridtype == BGRID_NE), &
+                                     shift, merge(shift,0,gridtype == BGRID_NE), recv))then
                je = jed
                js = js + 1
                select case(gridtype)
@@ -1122,6 +1128,7 @@
                if( .NOT. domain%symmetry ) js = js - 1
                do j = js ,je, midpoint
                   if( jsd.LE.j .AND. j.LE.jed+shift )then
+                     if(.NOT.fold_point_is_updated(domain, i, j, shift, shift, recv)) cycle
                      do l=1,l_size
                         ptr_fieldx = f_addrsx(l, 1)
                         ptr_fieldy = f_addrsy(l, 1)
@@ -1138,7 +1145,7 @@
             ! other half may have the wrong sign
             !off south edge, when update south or west direction
             i = domain%x(1)%global%end+shift
-            if ( recv(2) ) then
+            if(fold_point_is_updated(domain, i, jsd, shift, merge(shift,0,gridtype == BGRID_NE), recv)) then
                select case(gridtype)
                case(BGRID_NE)
                   js = domain%y(1)%global%begin
@@ -1177,7 +1184,9 @@
 
             !off north edge
             js = domain%y(1)%global%end
-            if(domain%y(1)%cyclic .AND. js.LT.jed .AND. recv(8))then
+            if(domain%y(1)%cyclic .AND. js.LT.jed .AND. &
+               fold_point_is_updated(domain, i, jed+merge(shift,0,gridtype == BGRID_NE), &
+                                     shift, merge(shift,0,gridtype == BGRID_NE), recv))then
                je = jed
                js = js + 1
                select case(gridtype)

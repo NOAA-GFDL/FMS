@@ -35,7 +35,8 @@ module test_mpp_update_domains_real
   use mpp_domains_mod, only : GLOBAL_DATA_DOMAIN, BITWISE_EXACT_SUM, BGRID_NE, CGRID_NE, DGRID_NE, AGRID
   use mpp_domains_mod, only : FOLD_SOUTH_EDGE, FOLD_NORTH_EDGE, FOLD_WEST_EDGE, FOLD_EAST_EDGE
   use mpp_domains_mod, only : MPP_DOMAIN_TIME, CYCLIC_GLOBAL_DOMAIN, NUPDATE,EUPDATE,SUPDATE, XUPDATE, YUPDATE
-  use mpp_domains_mod, only : EDGEONLY, SCALAR_PAIR
+  use mpp_domains_mod, only : EDGEUPDATE, SCALAR_PAIR
+  use mpp_domains_mod, only : WUPDATE
   use mpp_domains_mod, only : domain1D, domain2D, DomainCommunicator2D, BITWISE_EFP_SUM
   use mpp_domains_mod, only : mpp_get_compute_domain, mpp_get_data_domain
   use mpp_domains_mod, only : mpp_global_field, mpp_global_sum, mpp_global_max, mpp_global_min
@@ -73,6 +74,7 @@ module test_mpp_update_domains_real
   public :: test_fold_overlap_widths
   public :: test_fold_group_updates
   public :: test_fold_group_directional_updates
+  public :: test_fold_group_dgrid_rejection
   public :: test_lower_fold_faces
   public :: test_negative_fold_origins
   public :: test_lower_fold_vector_faces
@@ -380,7 +382,7 @@ module test_mpp_update_domains_real
 
   subroutine test_fold_group_updates()
     integer, parameter :: edges(4) = (/FOLD_NORTH_EDGE, FOLD_SOUTH_EDGE, FOLD_EAST_EDGE, FOLD_WEST_EDGE/)
-    integer, parameter :: grids(3) = (/BGRID_NE,CGRID_NE,DGRID_NE/)
+    integer, parameter :: grids(2) = (/BGRID_NE,CGRID_NE/)
     real(kind=r8_kind), parameter :: zero=0
     type(domain2D) :: domain
     type(mpp_group_update_type) :: group
@@ -426,8 +428,6 @@ module test_mpp_update_domains_real
           xpos = CORNER; ypos = CORNER
           if(grids(grid) == CGRID_NE) then
             xpos = EAST; ypos = NORTH
-          else if(grids(grid) == DGRID_NE) then
-            xpos = NORTH; ypos = EAST
           endif
           call mpp_get_memory_domain(domain, isx, iex, jsx, jex, position=xpos)
           call mpp_get_memory_domain(domain, isy, iey, jsy, jey, position=ypos)
@@ -509,79 +509,150 @@ module test_mpp_update_domains_real
     enddo
   end subroutine test_fold_group_updates
 
+  subroutine test_fold_group_dgrid_rejection(fold)
+    character(len=*), intent(in) :: fold
+    type(domain2D) :: domain
+    type(mpp_group_update_type) :: group
+    real(kind=r8_kind), allocatable :: x(:,:), y(:,:)
+    integer :: xflags, yflags, is, ie, js, je
+
+    xflags = CYCLIC_GLOBAL_DOMAIN; yflags = FOLD_SOUTH_EDGE
+    select case(fold)
+    case('east')
+      xflags = FOLD_EAST_EDGE; yflags = CYCLIC_GLOBAL_DOMAIN
+    case('west')
+      xflags = FOLD_WEST_EDGE; yflags = CYCLIC_GLOBAL_DOMAIN
+    case('south')
+    case default
+      call mpp_error(FATAL, 'test_fold_group_dgrid_rejection: invalid fold')
+    end select
+    call mpp_define_domains((/1,16,1,12/), (/1,1/), domain, xhalo=2, yhalo=2, &
+         xflags=xflags, yflags=yflags, symmetry=.false.)
+    call mpp_get_memory_domain(domain, is, ie, js, je)
+    allocate(x(is:ie,js:je), y(is:ie,js:je))
+    call mpp_create_group_update(group, x, y, domain, gridtype=DGRID_NE)
+    call mpp_clear_group_update(group)
+    call mpp_deallocate_domain(domain)
+  end subroutine test_fold_group_dgrid_rejection
+
   subroutine test_fold_group_directional_updates()
     integer, parameter :: xlo=7, xhi=22, ylo=-5, yhi=6
-    integer, parameter :: grids(3) = (/BGRID_NE,CGRID_NE,DGRID_NE/)
+    integer, parameter :: grids(2) = (/BGRID_NE,CGRID_NE/)
+    integer, parameter :: edges(3) = (/FOLD_SOUTH_EDGE,FOLD_EAST_EDGE,FOLD_WEST_EDGE/)
+    integer, parameter :: requests(7) = &
+         (/SUPDATE,WUPDATE,EUPDATE,NUPDATE,XUPDATE+YUPDATE,EDGEUPDATE,SUPDATE+EDGEUPDATE/)
     real(kind=r8_kind), parameter :: zero=0
     type(domain2D) :: domain
     type(mpp_group_update_type) :: group
     real(kind=r8_kind), allocatable :: x(:,:), y(:,:), expected_x(:,:), expected_y(:,:)
     real(kind=r8_kind), allocatable :: initial_x(:,:), initial_y(:,:)
-    integer :: grid, mode, width, xflags, yflags, test_layout(2), xpos, ypos
+    integer :: grid, mode, width, xflags, yflags, test_layout(2), xpos, ypos, fold, symmetry_case
+    integer :: request, flags, update_id, component, is, ie, js, je, position
     integer :: isx, iex, jsx, jex, isy, iey, jsy, jey, ii, jj
+    logical :: selected, west_on, east_on, south_on, north_on, edge_only
+    real(kind=r8_kind) :: actual, initial
 
     call mpp_define_layout((/xlo,xhi,ylo,yhi/), mpp_npes(), test_layout)
-    xflags = CYCLIC_GLOBAL_DOMAIN; yflags = FOLD_SOUTH_EDGE
-    call mpp_define_domains((/xlo,xhi,ylo,yhi/), test_layout, domain, &
-         whalo=2, ehalo=2, shalo=2, nhalo=2, xflags=xflags, yflags=yflags, &
-         symmetry=.false., name='directional fold group updates')
-
-    do grid=1,size(grids)
-      xpos = CORNER; ypos = CORNER
-      if(grids(grid) == CGRID_NE) then
-        xpos = EAST; ypos = NORTH
-      else if(grids(grid) == DGRID_NE) then
-        xpos = NORTH; ypos = EAST
-      endif
-      call mpp_get_memory_domain(domain, isx, iex, jsx, jex, position=xpos)
-      call mpp_get_memory_domain(domain, isy, iey, jsy, jey, position=ypos)
-      allocate(x(isx:iex,jsx:jex), expected_x(isx:iex,jsx:jex), initial_x(isx:iex,jsx:jex))
-      allocate(y(isy:iey,jsy:jey), expected_y(isy:iey,jsy:jey), initial_y(isy:iey,jsy:jey))
-      do jj=jsx,jex
-        do ii=isx,iex
-          x(ii,jj) = 1000*ii+jj
-        enddo
-      enddo
-      do jj=jsy,jey
-        do ii=isy,iey
-          y(ii,jj) = 100000+1000*ii+jj
-        enddo
-      enddo
-      initial_x = x; initial_y = y
-      do width=0,1
-        expected_x = initial_x; expected_y = initial_y
-        call mpp_update_domains(expected_x, expected_y, domain, flags=SUPDATE+EDGEONLY, gridtype=grids(grid), &
-             whalo=width, ehalo=width, shalo=width, nhalo=width)
-        if(grids(grid) == BGRID_NE .AND. isx <= xhi+1 .AND. xhi+1 <= iex .AND. &
-           jsx <= ylo-1 .AND. ylo-1 <= jex) then
-          if(expected_x(xhi+1,ylo-1) /= initial_x(xhi+1,ylo-1) .OR. &
-             expected_y(xhi+1,ylo-1) /= initial_y(xhi+1,ylo-1)) &
-            call mpp_error(FATAL, 'directional vector update changed an excluded corner')
+    do fold=1,size(edges)
+      do symmetry_case=0,1
+        ! Exhaustive masks use self-exchange; distributed cases exercise the reported south-only update.
+        if(mpp_npes() > 1 .AND. (fold /= 1 .OR. symmetry_case /= 0)) cycle
+        xflags = CYCLIC_GLOBAL_DOMAIN; yflags = edges(fold)
+        if(fold > 1) then
+          xflags = edges(fold); yflags = CYCLIC_GLOBAL_DOMAIN
         endif
-        do mode=1,2
-          x = initial_x; y = initial_y
-          call mpp_create_group_update(group, x, y, domain, flags=SUPDATE+EDGEONLY, gridtype=grids(grid), &
-               whalo=width, ehalo=width, shalo=width, nhalo=width)
-          if(mode == 1) then
-            call mpp_do_group_update(group, domain, zero)
-          else
-            call mpp_start_group_update(group, domain, zero)
-            call mpp_complete_group_update(group, domain, zero)
+        call mpp_define_domains((/xlo,xhi,ylo,yhi/), test_layout, domain, &
+             whalo=2, ehalo=2, shalo=2, nhalo=2, xflags=xflags, yflags=yflags, &
+             symmetry=symmetry_case == 1, name='directional fold group updates')
+
+        do grid=1,size(grids)
+          xpos = CORNER; ypos = CORNER
+          if(grids(grid) == CGRID_NE) then
+            xpos = EAST; ypos = NORTH
           endif
-          call compare_checksums(x, expected_x, 'directional fold group x')
-          call compare_checksums(y, expected_y, 'directional fold group y')
-          if(grids(grid) == BGRID_NE .AND. isx <= xhi+1 .AND. xhi+1 <= iex .AND. &
-             jsx <= ylo-1 .AND. ylo-1 <= jex) then
-            if(x(xhi+1,ylo-1) /= initial_x(xhi+1,ylo-1) .OR. &
-               y(xhi+1,ylo-1) /= initial_y(xhi+1,ylo-1)) &
-              call mpp_error(FATAL, 'directional fold group update changed an excluded corner')
-          endif
-          call mpp_clear_group_update(group)
+          call mpp_get_memory_domain(domain, isx, iex, jsx, jex, position=xpos)
+          call mpp_get_memory_domain(domain, isy, iey, jsy, jey, position=ypos)
+          allocate(x(isx:iex,jsx:jex), expected_x(isx:iex,jsx:jex), initial_x(isx:iex,jsx:jex))
+          allocate(y(isy:iey,jsy:jey), expected_y(isy:iey,jsy:jey), initial_y(isy:iey,jsy:jey))
+          do jj=jsx,jex
+            do ii=isx,iex
+              x(ii,jj) = 1000*ii+jj
+            enddo
+          enddo
+          do jj=jsy,jey
+            do ii=isy,iey
+              y(ii,jj) = 100000+1000*ii+jj
+            enddo
+          enddo
+          initial_x = x; initial_y = y
+          do request=1,size(requests)
+            flags = requests(request)
+            if(mpp_npes() > 1 .AND. flags /= SUPDATE .AND. flags /= SUPDATE+EDGEUPDATE) cycle
+            edge_only = flags == EDGEUPDATE .OR. flags == SUPDATE+EDGEUPDATE
+            west_on = BTEST(flags,WEST) .OR. flags == EDGEUPDATE
+            east_on = BTEST(flags,EAST) .OR. flags == EDGEUPDATE
+            south_on = BTEST(flags,SOUTH) .OR. flags == EDGEUPDATE
+            north_on = BTEST(flags,NORTH) .OR. flags == EDGEUPDATE
+            do width=0,1
+              if(width == 0 .AND. (fold /= 1 .OR. symmetry_case /= 0)) cycle
+              expected_x = initial_x; expected_y = initial_y
+              call mpp_update_domains(expected_x, expected_y, domain, flags=flags, gridtype=grids(grid), &
+                   whalo=width, ehalo=width, shalo=width, nhalo=1)
+              do mode=1,3
+                x = initial_x; y = initial_y
+                if(mode == 1) then
+                  update_id = mpp_start_update_domains(x, y, domain, flags=flags, gridtype=grids(grid), &
+                       whalo=width, ehalo=width, shalo=width, nhalo=1)
+                  call mpp_complete_update_domains(update_id, x, y, domain, flags=flags, gridtype=grids(grid), &
+                       whalo=width, ehalo=width, shalo=width, nhalo=1)
+                else
+                  call mpp_create_group_update(group, x, y, domain, flags=flags, gridtype=grids(grid), &
+                       whalo=width, ehalo=width, shalo=width, nhalo=1)
+                  if(mode == 2) then
+                    call mpp_do_group_update(group, domain, zero)
+                  else
+                    call mpp_start_group_update(group, domain, zero)
+                    call mpp_complete_group_update(group, domain, zero)
+                  endif
+                  call mpp_clear_group_update(group)
+                endif
+                call compare_checksums(x, expected_x, 'directional fold group x')
+                call compare_checksums(y, expected_y, 'directional fold group y')
+                do component=1,2
+                  position = xpos
+                  if(component == 2) position = ypos
+                  call mpp_get_compute_domain(domain, is, ie, js, je, position=position)
+                  call mpp_get_memory_domain(domain, isx, iex, jsx, jex, position=position)
+                  do jj=jsx,jex
+                    do ii=isx,iex
+                      selected = ii >= is-width .AND. ii <= ie+width .AND. jj >= js-width .AND. jj <= je+1
+                      if(ii < is) selected = selected .AND. west_on
+                      if(ii > ie) selected = selected .AND. east_on
+                      if(jj < js) selected = selected .AND. south_on
+                      if(jj > je) selected = selected .AND. north_on
+                      if(edge_only .AND. (ii < is .OR. ii > ie) .AND. (jj < js .OR. jj > je)) selected = .false.
+                      if(selected) cycle
+                      if(component == 1) then
+                        actual = x(ii,jj); initial = initial_x(ii,jj)
+                      else
+                        actual = y(ii,jj); initial = initial_y(ii,jj)
+                      endif
+                      if(actual /= initial) then
+                        write(*,*) 'excluded fold, symmetry, grid, flags, width, mode, component, i, j:', &
+                             fold, symmetry_case, grid, flags, width, mode, component, ii, jj
+                        call mpp_error(FATAL, 'directional fold update changed an excluded halo')
+                      endif
+                    enddo
+                  enddo
+                enddo
+              enddo
+            enddo
+          enddo
+          deallocate(x, y, expected_x, expected_y, initial_x, initial_y)
         enddo
+        call mpp_deallocate_domain(domain)
       enddo
-      deallocate(x, y, expected_x, expected_y, initial_x, initial_y)
     enddo
-    call mpp_deallocate_domain(domain)
   end subroutine test_fold_group_directional_updates
 
   subroutine test_fold_overlap_widths()

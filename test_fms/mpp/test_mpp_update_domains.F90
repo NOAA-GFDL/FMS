@@ -26,6 +26,7 @@ program test_mpp_update_domains
   use test_mpp_update_domains_real, only : test_fold_overlap_widths
   use test_mpp_update_domains_real, only : test_fold_group_updates
   use test_mpp_update_domains_real, only : test_fold_group_directional_updates
+  use test_mpp_update_domains_real, only : test_fold_group_dgrid_rejection
   use test_mpp_update_domains_real, only : test_lower_fold_faces
   use test_mpp_update_domains_real, only : test_negative_fold_origins
   use test_mpp_update_domains_real, only : test_lower_fold_vector_faces
@@ -42,10 +43,18 @@ program test_mpp_update_domains
 
   integer :: ierr
   integer :: stackmax=10000000
+  character(len=16) :: fold
   !> Initialize mpp and mpp IO modules
   call mpp_init(test_level=mpp_init_test_requests_allocated)
   call mpp_domains_init(MPP_DOMAIN_TIME)
   call mpp_domains_set_stack_size(stackmax)
+  if(command_argument_count() > 0) then
+    call get_command_argument(1, fold)
+    call test_fold_group_dgrid_rejection(trim(fold))
+    call mpp_domains_exit()
+    call MPI_FINALIZE(ierr)
+    stop
+  endif
   !> run the tests
   !> run the tests
   if (mpp_pe() == mpp_root_pe()) &
