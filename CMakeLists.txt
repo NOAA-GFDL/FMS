@@ -676,6 +676,7 @@ if(UNIT_TESTS)
     test_fms/diag_manager/test_modern_diag.F90
     test_fms/diag_manager/test_diag_buffer.F90
     test_fms/diag_manager/test_diag_on_device.F90
+    test_fms/diag_manager/test_diag_threads.F90
     test_fms/diag_manager/test_flexible_time.F90
     test_fms/diag_manager/test_flush_nc_file.F90
     test_fms/diag_manager/test_diag_out_yaml.F90

@@ -246,6 +246,7 @@ use platform_mod
   USE diag_output_mod, ONLY: get_diag_global_att, set_diag_global_att
   USE diag_grid_mod, ONLY: diag_grid_init, diag_grid_end
   use fms_diag_object_mod, only:fms_diag_object
+!$  USE omp_lib, ONLY: omp_lock_kind, omp_init_lock, omp_set_lock, omp_unset_lock
 
   USE constants_mod, ONLY: SECONDS_PER_DAY
   USE fms_diag_outfield_mod, ONLY: fmsDiagOutfieldIndex_type, fmsDiagOutfield_type
@@ -285,6 +286,8 @@ use platform_mod
   type(time_type) :: Time_end
   LOGICAL :: device_posts = .FALSE. !< True if OpenMP target regions run on a device. Otherwise send_data
                                     !! ignores on_device, as the host holds the data and runs the target regions.
+!$  INTEGER(KIND=omp_lock_kind) :: diag_send_lock !< Serializes the updates of an output buffer that posts from several
+!$                                              !! host threads make. A target loop cannot be in an OMP CRITICAL.
 
   !> @brief Send data over to output fields.
   !!
@@ -2799,8 +2802,8 @@ END FUNCTION register_static_field
                             END DO
                          END DO
                       ELSE
-! nvfortran 26.9 compiles a target teams loop inside OMP CRITICAL into a sequential kernel
-!!$OMP CRITICAL
+! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
+!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
                          ASSOCIATE (buf => output_fields(out_num)%buffer)
                          !$omp target teams loop collapse(3) if(dev_post)
                          DO k=ks, ke
@@ -2823,11 +2826,11 @@ END FUNCTION register_static_field
                             END DO
                          END DO
                          END ASSOCIATE
-!!$OMP END CRITICAL
+!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
                       END IF
                    END IF
-! nvfortran 26.9 compiles a target teams loop inside OMP CRITICAL into a sequential kernel
-!!$OMP CRITICAL
+! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
+!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
                    IF ( need_compute .AND. .NOT.phys_window ) THEN
                       IF ( ANY(mask(l_start(1)+hi:l_end(1)+hi,l_start(2)+hj:l_end(2)+hj,l_start(3):l_end(3))) ) &
                            & output_fields(out_num)%count_0d(sample) =&
@@ -2846,7 +2849,7 @@ END FUNCTION register_static_field
                       IF ( any_found ) output_fields(out_num)%count_0d(sample) =&
                            & output_fields(out_num)%count_0d(sample)+weight1
                    END IF
-!!$OMP END CRITICAL
+!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
 
                 ELSE ! missing value NOT present
                    IF (   (.NOT.ALL(mask(f1:f2,f3:f4,ks:ke)) .AND. mpp_pe() .EQ. mpp_root_pe()).AND.&
@@ -3165,8 +3168,8 @@ END FUNCTION register_static_field
                             END DO
                          END DO
                       ELSE
-! nvfortran 26.9 compiles a target teams loop inside OMP CRITICAL into a sequential kernel
-!!$OMP CRITICAL
+! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
+!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
                          ASSOCIATE (buf => output_fields(out_num)%buffer)
                          !$omp target teams loop collapse(3) if(dev_post)
                          DO k=ks, ke
@@ -3189,10 +3192,10 @@ END FUNCTION register_static_field
                             END DO
                          END DO
                          END ASSOCIATE
-!!$OMP END CRITICAL
+!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
                       END IF
-! nvfortran 26.9 compiles a target teams loop inside OMP CRITICAL into a sequential kernel
-!!$OMP CRITICAL
+! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
+!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
                       ! Count this post if any value counts (as ANY() would), in a loop that can run on the device
                       any_found = .FALSE.
                       !$omp target teams loop collapse(3) reduction(.or.:any_found) map(tofrom: any_found) if(dev_post)
@@ -3205,7 +3208,7 @@ END FUNCTION register_static_field
                       END DO
                       IF ( any_found ) output_fields(out_num)%count_0d(sample) =&
                            & output_fields(out_num)%count_0d(sample)+weight1
-!!$OMP END CRITICAL
+!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
                    END IF
                 ELSE ! no missing value defined, No mask
                    IF ( need_compute ) THEN
@@ -3313,8 +3316,8 @@ END FUNCTION register_static_field
                                  & field_out(f1:f2,f3:f4,ks:ke)*weight1
                          END IF
                       ELSE
-! nvfortran 26.9 compiles a target teams loop inside OMP CRITICAL into a sequential kernel
-!!$OMP CRITICAL
+! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
+!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
                          ASSOCIATE (buf => output_fields(out_num)%buffer)
                          !$omp target teams loop collapse(3) if(dev_post)
                          DO k=ks, ke
@@ -3331,7 +3334,7 @@ END FUNCTION register_static_field
                             END DO
                          END DO
                          END ASSOCIATE
-!!$OMP END CRITICAL
+!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
                       END IF
                    END IF
 !$OMP CRITICAL
@@ -4714,6 +4717,7 @@ END FUNCTION register_static_field
     ! is, if the default device is not the host. Without OpenMP, these lines are comments.
 !$  device_posts = omp_get_default_device() >= 0 .AND. &
 !$     & omp_get_default_device() < omp_get_num_devices()
+!$  CALL omp_init_lock(diag_send_lock)
 
     ! Determine pack_size from how many bytes a real value has (how compiled)
     pack_size = SIZE(TRANSFER(0.0_DblKind, (/0.0, 0.0, 0.0, 0.0/)))
