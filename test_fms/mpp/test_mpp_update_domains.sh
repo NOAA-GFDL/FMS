@@ -38,18 +38,18 @@ test_expect_success "folded domain updates with four PEs" '
     mpirun -n 4 ./test_mpp_update_domains
 '
 test_expect_failure "reject D-grid groups on south folds" '
-    mpirun -n 1 ./test_mpp_update_domains south > dgrid-south.log 2>&1
+    mpirun -n 1 ./test_mpp_update_domains south > dgrid-south.out 2>&1
 '
 test_expect_failure "reject D-grid groups on east folds" '
-    mpirun -n 1 ./test_mpp_update_domains east > dgrid-east.log 2>&1
+    mpirun -n 1 ./test_mpp_update_domains east > dgrid-east.out 2>&1
 '
 test_expect_failure "reject D-grid groups on west folds" '
-    mpirun -n 1 ./test_mpp_update_domains west > dgrid-west.log 2>&1
+    mpirun -n 1 ./test_mpp_update_domains west > dgrid-west.out 2>&1
 '
 test_expect_success "D-grid groups report unsupported fold corrections" '
-    grep -q "D-grid group updates on south/east/west folds are not supported" dgrid-south.log &&
-    grep -q "D-grid group updates on south/east/west folds are not supported" dgrid-east.log &&
-    grep -q "D-grid group updates on south/east/west folds are not supported" dgrid-west.log
+    grep -q "D-grid group updates on south/east/west folds are not supported" dgrid-south.out &&
+    grep -q "D-grid group updates on south/east/west folds are not supported" dgrid-east.out &&
+    grep -q "D-grid group updates on south/east/west folds are not supported" dgrid-west.out
 '
 test_expect_success "corner mosaic with (32 PEs)" '
     mpirun -n 32 ./test_corner_mosaic
