@@ -2331,6 +2331,10 @@ END FUNCTION register_static_field
                & ' cannot be posted from the device: '//TRIM(reason), FATAL)
           IF ( .NOT.output_fields(out_num)%buffer_on_device ) THEN
              !$omp target enter data map(to: output_fields(out_num)%buffer)
+             ! The counts of a variable mask are on the device with the buffer (they only exist for a time average)
+             IF ( input_fields(diag_field_id)%mask_variant .AND. average ) THEN
+                !$omp target enter data map(to: output_fields(out_num)%counter)
+             END IF
              output_fields(out_num)%buffer_on_device = .TRUE.
           END IF
           output_fields(out_num)%buffer_host_current = .FALSE.
@@ -2635,7 +2639,7 @@ END FUNCTION register_static_field
 ! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
 !$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
                       IF ( reduced_k_range ) THEN
-                         ASSOCIATE (buf => output_fields(out_num)%buffer)
+                         ASSOCIATE (buf => output_fields(out_num)%buffer, cnt => output_fields(out_num)%counter)
                          !$omp target teams loop collapse(3) if(dev_post)
                          DO k = ksr, ker
                             DO j = js, je
@@ -2650,33 +2654,34 @@ END FUNCTION register_static_field
                                              & buf(i-hi,j-hj,k-ksr+1,sample) +&
                                              & field_out(i-is+1+hi, j-js+1+hj, k) * weight1
                                      END IF
-                                     output_fields(out_num)%counter(i-hi,j-hj,k-ksr+1,sample) =&
-                                          & output_fields(out_num)%counter(i-hi,j-hj,k-ksr+1,sample) + weight1
+                                     cnt(i-hi,j-hj,k-ksr+1,sample) = cnt(i-hi,j-hj,k-ksr+1,sample) + weight1
                                   END IF
                                END DO
                             END DO
                          END DO
                          END ASSOCIATE
                       ELSE
+                         ASSOCIATE (buf => output_fields(out_num)%buffer, cnt => output_fields(out_num)%counter)
+                         !$omp target teams loop collapse(3) if(dev_post)
                          DO k=ks, ke
                             DO j=js, je
                                DO i=is, ie
                                   IF ( mask(i-is+1+hi, j-js+1+hj, k) ) THEN
                                      IF ( pow_value /= 1 ) THEN
-                                        output_fields(out_num)%buffer(i-hi,j-hj,k,sample) =&
-                                             & output_fields(out_num)%buffer(i-hi,j-hj,k,sample) +&
+                                        buf(i-hi,j-hj,k,sample) =&
+                                             & buf(i-hi,j-hj,k,sample) +&
                                              & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
                                      ELSE
-                                        output_fields(out_num)%buffer(i-hi,j-hj,k,sample) =&
-                                             & output_fields(out_num)%buffer(i-hi,j-hj,k,sample) +&
+                                        buf(i-hi,j-hj,k,sample) =&
+                                             & buf(i-hi,j-hj,k,sample) +&
                                              & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
                                      END IF
-                                     output_fields(out_num)%counter(i-hi,j-hj,k,sample) =&
-                                          &output_fields(out_num)%counter(i-hi,j-hj,k,sample) + weight1
+                                     cnt(i-hi,j-hj,k,sample) = cnt(i-hi,j-hj,k,sample) + weight1
                                   END IF
                                END DO
                             END DO
                          END DO
+                         END ASSOCIATE
                       END IF
 !$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
                    END IF
@@ -4037,7 +4042,7 @@ END FUNCTION register_static_field
   !> @brief Why an output field cannot be updated from a send_data post from the OpenMP device, or '' if it can.
   !! Posts from the device cover time averages (also rms, pow and diurnal), sums, maxima and minima and
   !! instantaneous values over the full field, a region or a reduced k range, with an rmask or a logical mask (with
-  !! or without a missing value) and with a valid range, from one thread.
+  !! or without a missing value, also one that changes with time) and with a valid range, from one thread.
   FUNCTION device_post_unsupported(diag_field_id, out_num, numthreads, active_omp_level) RESULT(reason)
     INTEGER, INTENT(in) :: diag_field_id    !< The input field
     INTEGER, INTENT(in) :: out_num          !< One of its output fields
@@ -4049,7 +4054,6 @@ END FUNCTION register_static_field
     IF ( use_refactored_send ) reason = 'use_refactored_send is not supported'
     IF ( debug_diag_manager ) reason = 'debug_diag_manager is not supported'
     IF ( numthreads /= 1 .OR. active_omp_level > 1 ) reason = 'posts from OpenMP threads are not supported'
-    IF ( input_fields(diag_field_id)%mask_variant ) reason = 'mask_variant is not supported'
   END FUNCTION device_post_unsupported
 
   !> Create an OpenMP device copy of a temporary of send_data, without copying its values. It wraps the
@@ -4461,22 +4465,23 @@ END FUNCTION register_static_field
        b3=SIZE(output_fields(out_num)%buffer,3)
        b4=SIZE(output_fields(out_num)%buffer,4)
        IF ( input_fields(in_num)%mask_variant ) THEN
+          ASSOCIATE (buf => output_fields(out_num)%buffer, cnt => output_fields(out_num)%counter)
+          !$omp target teams loop collapse(4) if(dev)
           DO m=1, b4
              DO k=1, b3
                 DO j=1, b2
                    DO i=1, b1
-                      IF ( output_fields(out_num)%counter(i,j,k,m) > 0. )THEN
-                         output_fields(out_num)%buffer(i,j,k,m) = &
-                              & output_fields(out_num)%buffer(i,j,k,m)/output_fields(out_num)%counter(i,j,k,m)
-                         IF ( time_rms ) output_fields(out_num)%buffer(i,j,k,m) = &
-                              SQRT(output_fields(out_num)%buffer(i,j,k,m))
+                      IF ( cnt(i,j,k,m) > 0. )THEN
+                         buf(i,j,k,m) = buf(i,j,k,m)/cnt(i,j,k,m)
+                         IF ( time_rms ) buf(i,j,k,m) = SQRT(buf(i,j,k,m))
                       ELSE
-                         output_fields(out_num)%buffer(i,j,k,m) =  missvalue
+                         buf(i,j,k,m) =  missvalue
                       END IF
                    END DO
                 END DO
              END DO
           END DO
+          END ASSOCIATE
        ELSE  !not mask variant
           ASSOCIATE (buf => output_fields(out_num)%buffer)
           DO m = 1, b4
@@ -4626,7 +4631,24 @@ END FUNCTION register_static_field
        END DO
        END ASSOCIATE
        IF ( dev ) output_fields(out_num)%buffer_host_current = .FALSE.
-       IF ( input_fields(in_num)%mask_variant .AND. average ) output_fields(out_num)%counter = 0.0
+       IF ( input_fields(in_num)%mask_variant .AND. average ) THEN
+          b1 = SIZE(output_fields(out_num)%counter,1)
+          b2 = SIZE(output_fields(out_num)%counter,2)
+          b3 = SIZE(output_fields(out_num)%counter,3)
+          b4 = SIZE(output_fields(out_num)%counter,4)
+          ASSOCIATE (cnt => output_fields(out_num)%counter)
+          !$omp target teams loop collapse(4) if(dev)
+          DO m = 1, b4
+             DO k = 1, b3
+                DO j = 1, b2
+                   DO i = 1, b1
+                      cnt(i,j,k,m) = 0.0
+                   END DO
+                END DO
+             END DO
+          END DO
+          END ASSOCIATE
+       END IF
     END IF
   END FUNCTION writing_field
 
@@ -4758,6 +4780,10 @@ END FUNCTION register_static_field
     DO out_num = 1, num_output_fields
        IF ( output_fields(out_num)%buffer_on_device ) THEN
           !$omp target exit data map(delete: output_fields(out_num)%buffer)
+          IF ( input_fields(output_fields(out_num)%input_field)%mask_variant .AND. &
+               & output_fields(out_num)%time_average ) THEN
+             !$omp target exit data map(delete: output_fields(out_num)%counter)
+          END IF
           output_fields(out_num)%buffer_on_device = .FALSE.
           output_fields(out_num)%buffer_host_current = .TRUE.
        END IF
