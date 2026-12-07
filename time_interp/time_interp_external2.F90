@@ -53,7 +53,7 @@ module time_interp_external2_mod
        mpp_get_global_domain, NULL_DOMAIN2D
   use time_interp_mod, only : time_interp, time_interp_init
   use axis_utils2_mod, only : get_axis_cart, get_axis_modulo, get_axis_modulo_times
-  use fms_mod, only : lowercase, check_nml_error
+  use fms_mod, only : lowercase, check_nml_error, string
   use platform_mod, only: r8_kind, FMS_PATH_LEN, FMS_FILE_LEN
   use horiz_interp_mod, only : horiz_interp, horiz_interp_type
   use horiz_interp_type_mod, only : CONSERVE
@@ -301,7 +301,7 @@ module time_interp_external2_mod
       character(len=1) :: cart
       character(len=1), dimension(4) :: cart_dir
       character(len=128) :: units, fld_units
-      character(len=128) :: msg, calendar_type, timebeg, timeend
+      character(len=128) :: calendar_type, timebeg, timeend
       character(len=128) :: timename, timeunits
       character(len=128), allocatable :: axisname(:)
       integer,            allocatable :: axislen(:)
@@ -371,9 +371,8 @@ module time_interp_external2_mod
       call get_dimension_size(fileobj, timename, ntime)
 
       if (ntime < 1) then
-          write(msg,'(a15,a,a58)') 'external field ',trim(fieldname),&
-           ' does not have an associated record dimension (REQUIRED) '
-          call mpp_error(FATAL,trim(msg))
+          call mpp_error(FATAL, 'external field '//trim(fieldname)// &
+               ' does not have an associated record dimension (REQUIRED)')
       endif
 
       !--- get time calendar_type
@@ -495,8 +494,7 @@ module time_interp_external2_mod
          call get_axis_cart(fileobj, axisname(j), cart)
          len = axislen(j)
          if (cart == 'N' .and. .not. ignore_axatts) then
-            write(msg,'(a,"/",a)')  trim(file),trim(fieldname)
-            call mpp_error(FATAL,'file/field '//trim(msg)// &
+            call mpp_error(FATAL,'file/field '//trim(file)//'/'//trim(fieldname)// &
                  ' couldnt recognize axis atts in time_interp_external')
          else if (cart == 'N' .and. ignore_axatts) then
             cart = cart_dir(j)
@@ -521,8 +519,8 @@ module time_interp_external2_mod
                loaded_fields(num_fields)%siz(1) = dxsize
             endif
             if (len /= gxsize) then
-               write(msg,'(a,"/",a)')  trim(file),trim(fieldname)
-               call mpp_error(FATAL,'time_interp_ext, file/field '//trim(msg)//' x dim doesnt match model')
+               call mpp_error(FATAL,'time_interp_ext, file/field '//trim(file)//'/'//trim(fieldname)// &
+                    ' x dim doesnt match model')
             endif
          case ('Y')
             loaded_fields(num_fields)%axisname(2) = axisname(j)
@@ -542,8 +540,8 @@ module time_interp_external2_mod
                loaded_fields(num_fields)%siz(2) = dysize
             endif
             if (len /= gysize) then
-               write(msg,'(a,"/",a)')  trim(file),trim(fieldname)
-               call mpp_error(FATAL,'time_interp_ext, file/field '//trim(msg)//' y dim doesnt match model')
+               call mpp_error(FATAL,'time_interp_ext, file/field '//trim(file)//'/'//trim(fieldname)// &
+                    ' y dim doesnt match model')
             endif
          case ('Z')
             loaded_fields(num_fields)%axisname(3) = axisname(j)
@@ -683,9 +681,8 @@ module time_interp_external2_mod
 
       do j=1,ntime-1
          if (loaded_fields(num_fields)%time(j) >= loaded_fields(num_fields)%time(j+1)) then
-            write(msg,'(A,i20)') "times not monotonically increasing. Filename: " &
-                 //TRIM(file)//"  field:  "//TRIM(fieldname)//" timeslice: ", j
-            call mpp_error(FATAL, TRIM(msg))
+            call mpp_error(FATAL, "times not monotonically increasing. Filename: " &
+                 //TRIM(file)//"  field:  "//TRIM(fieldname)//" timeslice: "//string(j))
          endif
       enddo
 
