@@ -1934,6 +1934,30 @@ end subroutine mpp_get_tile_compute_domains
      domain_axis_spec_out%is_global = domain_axis_spec_in%is_global
   end subroutine mpp_copy_domain_axis_spec
 
+  logical function fold_point_is_updated(domain, i, j, ishift, jshift, recv) result(updated)
+    type(domain2D), intent(in) :: domain
+    integer, intent(in) :: i, j, ishift, jshift
+    logical, intent(in) :: recv(8)
+    integer :: dir
+
+    ! Symmetry and staggering determine whether a fold-line point belongs to an edge or a corner receive.
+    dir = 0
+    if(i < domain%x(1)%compute%begin) then
+      dir = 5
+      if(j < domain%y(1)%compute%begin) dir = 4
+      if(j > domain%y(1)%compute%end+jshift) dir = 6
+    else if(i > domain%x(1)%compute%end+ishift) then
+      dir = 1
+      if(j < domain%y(1)%compute%begin) dir = 2
+      if(j > domain%y(1)%compute%end+jshift) dir = 8
+    else
+      if(j < domain%y(1)%compute%begin) dir = 3
+      if(j > domain%y(1)%compute%end+jshift) dir = 7
+    endif
+    updated = .true.
+    if(dir > 0) updated = recv(dir)
+  end function fold_point_is_updated
+
   !######################################################################
   subroutine set_group_update(group, domain)
      type(mpp_group_update_type), intent(inout) :: group
