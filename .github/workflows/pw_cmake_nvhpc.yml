@@ -1,0 +1,30 @@
+name: CMake build with NVHPC
+
+on:
+  pull_request:
+  push:
+    branches: main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nvhpc-build:
+    runs-on: [self-hosted, pw-platform, ARM64]
+    strategy:
+      matrix:
+        yaml-support: ["OFF" , "ON"]
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4.2.2
+    - name: Configure
+      run: |
+        source /usr/share/lmod/lmod/init/bash
+        source /contrib/gpu/gpu-env.sh
+        cmake -B build -DCMAKE_BUILD_TYPE="Debug" -DWITH_YAML="${{ matrix.yaml-support }}"
+    - name: Compile
+      run: |
+        source /usr/share/lmod/lmod/init/bash
+        source /contrib/gpu/gpu-env.sh
+        cmake --build build

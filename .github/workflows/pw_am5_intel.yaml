@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   compile_AM5:
-    runs-on: [self-hosted, pw-platform]
+    runs-on: [self-hosted, pw-platform, x64]
     strategy:
       fail-fast: false
     steps:
