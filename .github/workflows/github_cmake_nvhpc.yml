@@ -21,6 +21,7 @@ jobs:
     - name: Configure
       run: |
         source /usr/share/lmod/lmod/init/bash
+        module use /opt/nvidia/hpc_sdk/modulefiles
         module load nvhpc-hpcx
         source /contrib/gpu/add-libs.sh
         mkdir build
@@ -29,6 +30,7 @@ jobs:
     - name: Compile
       run: |
         source /usr/share/lmod/lmod/init/bash
+        module use /opt/nvidia/hpc_sdk/modulefiles
         module load nvhpc-hpcx
         source /contrib/gpu/add-libs.sh
         cmake --build .
