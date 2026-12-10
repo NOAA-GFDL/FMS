@@ -21,16 +21,12 @@ jobs:
     - name: Configure
       run: |
         source /usr/share/lmod/lmod/init/bash
-        module use /opt/nvidia/hpc_sdk/modulefiles
-        module load nvhpc-hpcx
-        source /contrib/gpu/add-libs.sh
+        source /contrib/gpu/gpu-env.sh
         mkdir build
         cd build
         cmake -DCMAKE_BUILD_TYPE="Debug" -DWITH_YAML="${{ matrix.yaml-support }}" ..
     - name: Compile
       run: |
         source /usr/share/lmod/lmod/init/bash
-        module use /opt/nvidia/hpc_sdk/modulefiles
-        module load nvhpc-hpcx
-        source /contrib/gpu/add-libs.sh
+        source /contrib/gpu/gpu-env.sh
         cmake --build .
