@@ -2381,6 +2381,7 @@ end subroutine set_group_update
 
 
 !######################################################################
+  !> Clears/deallocates all fields and resets the group update structure to its initial state.
   subroutine mpp_clear_group_update(group)
      type(mpp_group_update_type), intent(inout) :: group
 
@@ -2399,6 +2400,9 @@ end subroutine set_group_update
   end subroutine mpp_clear_group_update
 
 !#####################################################################
+  !> Checks if the group update structure has been initialized.
+  !! Initialization in this context is only done when the group update structure
+  !! is actually used for the update via mpp_do_group_update or mpp_start_group_update.
   function mpp_group_update_initialized(group)
      type(mpp_group_update_type), intent(in) :: group
      logical :: mpp_group_update_initialized
@@ -2408,6 +2412,8 @@ end subroutine set_group_update
   end function mpp_group_update_initialized
 
 !#####################################################################
+  !> Checks if the group update structure has been set with at least one scalar or vector field.
+  !! @return .true. if at least one scalar or vector field has been added, .false. otherwise.
   function mpp_group_update_is_set(group)
      type(mpp_group_update_type), intent(in) :: group
      logical :: mpp_group_update_is_set
