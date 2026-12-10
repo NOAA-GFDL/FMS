@@ -20,6 +20,7 @@ jobs:
       uses: actions/checkout@v4.2.2
     - name: Configure
       run: |
+        source /usr/share/lmod/lmod/init/bash
         module load nvhpc-hpcx
         source /contrib/gpu/add-libs.sh
         mkdir build
@@ -27,6 +28,7 @@ jobs:
         cmake -DCMAKE_BUILD_TYPE="Debug" -DWITH_YAML="${{ matrix.yaml-support }}" ..
     - name: Compile
       run: |
+        source /usr/share/lmod/lmod/init/bash
         module load nvhpc-hpcx
         source /contrib/gpu/add-libs.sh
         cmake --build .
