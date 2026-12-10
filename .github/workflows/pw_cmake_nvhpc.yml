@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   nvhpc-build:
-    runs-on: [self-hosted, ARM64]
+    runs-on: [self-hosted, pw-platform, ARM64]
     strategy:
       matrix:
         yaml-support: ["OFF" , "ON"]
