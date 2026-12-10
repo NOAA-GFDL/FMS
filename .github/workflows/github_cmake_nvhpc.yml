@@ -22,11 +22,9 @@ jobs:
       run: |
         source /usr/share/lmod/lmod/init/bash
         source /contrib/gpu/gpu-env.sh
-        mkdir build
-        cd build
-        cmake -DCMAKE_BUILD_TYPE="Debug" -DWITH_YAML="${{ matrix.yaml-support }}" ..
+        cmake -B build -DCMAKE_BUILD_TYPE="Debug" -DWITH_YAML="${{ matrix.yaml-support }}"
     - name: Compile
       run: |
         source /usr/share/lmod/lmod/init/bash
         source /contrib/gpu/gpu-env.sh
-        cmake --build .
+        cmake --build build
