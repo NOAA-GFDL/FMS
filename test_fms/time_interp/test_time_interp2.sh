@@ -71,11 +71,19 @@ test_expect_success "test time interpolation external with conservative horizont
   mpirun -n 4 ./test_time_interp_conservative_hi_r8
 '
 
+cat <<_EOF > input.nml
+&test_time_interp_external_nml
+cal_type="julian"
+/
+&test_time_interp_external_create_input_nml
+create_conservative_hi_input=.false.
+/
+_EOF
 test_expect_success "create input files for time_interp_external with r4_kind" '
   mpirun -n 4 ./test_time_interp_external_create_input_r4
 '
 
-sed -i 's/no_leap/julian' input.nml
+sed -i 's/no_leap/julian/' input.nml
 test_expect_success "test time interpolation external with r4_kind (julian)" '
   mpirun -n 4 ./test_time_interp_external_r4
 '
