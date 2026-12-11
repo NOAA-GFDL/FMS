@@ -22,9 +22,6 @@ program test_time_interp_with_interp
 
   use fms_mod, only: fms_init, fms_end
 
-  use fms2_io_mod, only: FmsNetcdfFile_t, fms2_io_init, open_file, close_file, register_axis, write_data
-  use fms2_io_mod, only: register_field, unlimited, register_variable_attribute
-
   use horiz_interp_mod, only: horiz_interp_type, horiz_interp_new, horiz_interp_init
 
   use mpp_mod, only: input_nml_file, mpp_pe, mpp_root_pe, mpp_npes, mpp_error, FATAL
@@ -45,7 +42,7 @@ program test_time_interp_with_interp
   integer, parameter :: nlon_file = nlon_model / 2
   integer, parameter :: nlat_file = nlat_model / 2
 
-  !time_interp data file
+  !time_interp data file (created by test_time_interp_external_create_input)
   character(len=128) :: filename='INPUT/aerosol2.climatology.nc'
   character(len=128) :: fieldname='so4_anthro'
 
@@ -63,7 +60,6 @@ program test_time_interp_with_interp
 
   !time
   type(time_type) :: time
-  integer :: times(ntime) = (/0,2,4/)
   integer :: test_times(ntime-1) = (/1,3/)
 
   !time_interp_external
@@ -128,8 +124,6 @@ program test_time_interp_with_interp
     end do
   end do
 
-  !generate_file
-  call generate_file(filename, lon_file, lat_file, times, fieldname, data_file)
   lon_file = lon_file * DEG_TO_RAD
   lat_file = lat_file * DEG_TO_RAD
 
@@ -160,55 +154,5 @@ program test_time_interp_with_interp
   deallocate(answers)
 
   call fms_end()
-
-contains
-
-  subroutine generate_file(filename, lon, lat, times, fieldname, data)
-
-    character(len=*), intent(in) :: filename
-    real(TEST_FMS_KIND_), intent(in) :: lon(:,:), lat(:,:)
-    integer, intent(in) :: times(:)
-    character(len=*), intent(in) :: fieldname
-    real(TEST_FMS_KIND_), intent(inout) :: data(:,:)
-
-    type(FmsNetcdfFile_t) :: fileobj !< fileobj
-    integer :: nlon, nlat, i, j
-
-    nlon = size(data, 1)
-    nlat = size(data, 2)
-
-    !< Create a file to test with:
-    if (mpp_pe() .eq. mpp_root_pe()) then
-      if (open_file(fileobj, filename, "overwrite")) then
-        call register_axis(fileobj, "lon", nlon)
-        call register_axis(fileobj, "lat", nlat)
-        call register_axis(fileobj, "time", unlimited)
-
-        call register_field(fileobj, "lon", "double", dimensions=(/"lon"/))
-        call register_field(fileobj, "lat", "double", dimensions=(/"lat"/))
-        call register_field(fileobj, "time", "double", dimensions=(/"time"/))
-
-        call register_field(fileobj, fieldname, "double", dimensions=(/"lon ", "lat ", "time"/))
-
-        call register_variable_attribute(fileobj, "lon", "cartesian_axis", "X", str_len=1)
-        call register_variable_attribute(fileobj, "lat", "cartesian_axis", "Y", str_len=1)
-
-        call register_variable_attribute(fileobj, "time", "cartesian_axis", "T", str_len=1)
-        call register_variable_attribute(fileobj, "time", "units", "days since 1800-01-01 00:00:00",str_len=30)
-        call register_variable_attribute(fileobj, "time", "calendar", "julian", str_len=6)
-
-        !center points
-        call write_data(fileobj, "lat", lat(1,1:nlat))
-        call write_data(fileobj, "lon", lon(1:nlon,1))
-        call write_data(fileobj, "time", times)
-
-        do i=0, size(times) - 1
-          call write_data(fileobj, fieldname, (i+1)*1000 + data, unlim_dim_level=i+1)
-        enddo
-        call close_file(fileobj)
-      endif
-    end if
-
-  end subroutine generate_file
 
 end program test_time_interp_with_interp

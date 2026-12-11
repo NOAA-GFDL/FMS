@@ -19,7 +19,8 @@
 program test_time_interp_external_create_input
 
 use constants_mod,   only : constants_init
-use mpp_mod,         only : mpp_init, mpp_exit, mpp_pe, mpp_root_pe, mpp_sync
+use mpp_mod,         only : mpp_init, mpp_exit, mpp_pe, mpp_root_pe, mpp_sync, input_nml_file
+use fms_mod,         only : check_nml_error
 use mpp_domains_mod, only : mpp_domains_init
 use fms2_io_mod,     only : FmsNetcdfFile_t, fms2_io_init, open_file, close_file, write_data, register_axis
 use fms2_io_mod,     only : register_field, unlimited, register_variable_attribute
@@ -37,14 +38,25 @@ integer, parameter :: kindl = TEST_FMS_KIND_
 type(FmsNetcdfFile_t) :: fileobj
 real(TEST_FMS_KIND_), allocatable  :: data_in(:,:)
 real(TEST_FMS_KIND_), allocatable  :: data_in_1d(:)
+integer :: ierr
+!> if true, only the input file for test_time_interp_conservative_hi is created
+logical :: create_conservative_hi_input = .false.
+namelist /test_time_interp_external_create_input_nml/ create_conservative_hi_input
 
 call mpp_init
 call constants_init
 call fms2_io_init
 call mpp_domains_init
 
-call create_input_files
-call create_input_files_1d
+read (input_nml_file, test_time_interp_external_create_input_nml, iostat=ierr)
+ierr = check_nml_error(ierr, 'test_time_interp_external_create_input_nml')
+
+if (create_conservative_hi_input) then
+    call create_input_files_conservative_hi
+else
+    call create_input_files
+    call create_input_files_1d
+endif
 
 call mpp_exit
 
@@ -127,5 +139,57 @@ contains
 
         call mpp_sync()
     end subroutine create_input_files_1d
+
+    !> Writes the netcdf input file for test_time_interp_conservative_hi
+    subroutine create_input_files_conservative_hi
+        integer, parameter :: nlon_file = 45, nlat_file = 23, ntime = 3
+        character(len=128) :: filename_chi = 'INPUT/aerosol2.climatology.nc'
+        integer :: j, times(ntime) = (/0,2,4/)
+        real(TEST_FMS_KIND_) :: lon_c(nlon_file), lat_c(nlat_file), data_c(nlon_file, nlat_file)
+
+        do i=1, nlon_file
+            lon_c(i) = real(2*(i-1), kindl)
+        enddo
+        do j=1, nlat_file
+            lat_c(j) = real(2*(j-1), kindl)
+        enddo
+        do j=1, nlat_file
+            do i=1, nlon_file
+                data_c(i,j) = real(i*nlon_file + j, kindl)
+            enddo
+        enddo
+
+        if (mpp_pe() .eq. mpp_root_pe()) then
+            if (open_file(fileobj, filename_chi, "overwrite")) then
+                call register_axis(fileobj, "lon", nlon_file)
+                call register_axis(fileobj, "lat", nlat_file)
+                call register_axis(fileobj, "time", unlimited)
+
+                call register_field(fileobj, "lon", "double", dimensions=(/"lon"/))
+                call register_field(fileobj, "lat", "double", dimensions=(/"lat"/))
+                call register_field(fileobj, "time", "double", dimensions=(/"time"/))
+
+                call register_field(fileobj, fieldname, "double", dimensions=(/"lon ", "lat ", "time"/))
+
+                call register_variable_attribute(fileobj, "lon", "cartesian_axis", "X", str_len=1)
+                call register_variable_attribute(fileobj, "lat", "cartesian_axis", "Y", str_len=1)
+
+                call register_variable_attribute(fileobj, "time", "cartesian_axis", "T", str_len=1)
+                call register_variable_attribute(fileobj, "time", "units", "days since 1800-01-01 00:00:00",str_len=30)
+                call register_variable_attribute(fileobj, "time", "calendar", "julian", str_len=6)
+
+                call write_data(fileobj, "lat", lat_c)
+                call write_data(fileobj, "lon", lon_c)
+                call write_data(fileobj, "time", times)
+
+                do i=0, ntime-1
+                    call write_data(fileobj, fieldname, (i+1)*1000 + data_c, unlim_dim_level=i+1)
+                enddo
+                call close_file(fileobj)
+            endif
+        endif
+
+        call mpp_sync()
+    end subroutine create_input_files_conservative_hi
 
 end program test_time_interp_external_create_input
