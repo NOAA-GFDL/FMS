@@ -944,7 +944,7 @@ subroutine reset_src_data_region(index, is, ie, js, je)
    integer             :: nk, nbuf
 
    if( is == loaded_fields(index)%is_src .AND. ie == loaded_fields(index)%ie_src .AND. &
-       js == loaded_fields(index)%js_src .AND. ie == loaded_fields(index)%je_src ) return
+       js == loaded_fields(index)%js_src .AND. je == loaded_fields(index)%je_src ) return
 
    if( .NOT. ASSOCIATED(loaded_fields(index)%src_data) ) call mpp_error(FATAL, &
        "time_interp_external: field(index)%src_data is not associated")
