@@ -221,7 +221,7 @@ subroutine mpp_exit()
 
      call mpp_sync()
      call FLUSH( out_unit )
-     close(warn_unit)
+     if(warn_unit /= -1) close(warn_unit)
 
      if( pe.EQ.root_pe )then
         write( out_unit,'(/a,i6,a)' ) 'Tabulating mpp_clock statistics across ', npes, ' PEs...'
