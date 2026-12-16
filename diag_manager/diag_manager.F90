@@ -246,7 +246,6 @@ use platform_mod
   USE diag_output_mod, ONLY: get_diag_global_att, set_diag_global_att
   USE diag_grid_mod, ONLY: diag_grid_init, diag_grid_end
   use fms_diag_object_mod, only:fms_diag_object
-!$  USE omp_lib, ONLY: omp_lock_kind, omp_init_lock, omp_set_lock, omp_unset_lock
 
   USE constants_mod, ONLY: SECONDS_PER_DAY
   USE fms_diag_outfield_mod, ONLY: fmsDiagOutfieldIndex_type, fmsDiagOutfield_type
@@ -286,8 +285,6 @@ use platform_mod
   type(time_type) :: Time_end
   LOGICAL :: device_posts = .FALSE. !< True if OpenMP target regions run on a device. Otherwise send_data
                                     !! ignores on_device, as the host holds the data and runs the target regions.
-!$  INTEGER(KIND=omp_lock_kind) :: diag_send_lock !< Serializes the updates of an output buffer that posts from several
-!$                                              !! host threads make. A target loop cannot be in an OMP CRITICAL.
 
   !> @brief Send data over to output fields.
   !!
@@ -2645,54 +2642,100 @@ END FUNCTION register_static_field
                          END DO
                       END IF
                    ELSE
-! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
-                      IF ( reduced_k_range ) THEN
-                         ASSOCIATE (buf => output_fields(out_num)%buffer, cnt => output_fields(out_num)%counter)
-                         !$omp target teams loop collapse(3) if(dev_post)
-                         DO k = ksr, ker
-                            DO j = js, je
-                               DO i = is, ie
-                                  IF ( mask(i-is+1+hi, j-js+1+hj, k) ) THEN
-                                     IF ( pow_value /= 1 ) THEN
-                                        buf(i-hi,j-hj,k-ksr+1,sample) =&
-                                             & buf(i-hi,j-hj,k-ksr+1,sample) +&
-                                             & (field_out(i-is+1+hi, j-js+1+hj, k) * weight1)**(pow_value)
-                                     ELSE
-                                        buf(i-hi,j-hj,k-ksr+1,sample) =&
-                                             & buf(i-hi,j-hj,k-ksr+1,sample) +&
-                                             & field_out(i-is+1+hi, j-js+1+hj, k) * weight1
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                      IF ( dev_post ) THEN
+                         IF ( reduced_k_range ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer, cnt => output_fields(out_num)%counter)
+                            !$omp target teams loop collapse(3)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( mask(i-is+1+hi, j-js+1+hj, k) ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & (field_out(i-is+1+hi, j-js+1+hj, k) * weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & field_out(i-is+1+hi, j-js+1+hj, k) * weight1
+                                        END IF
+                                        cnt(i-hi,j-hj,k-ksr+1,sample) = cnt(i-hi,j-hj,k-ksr+1,sample) + weight1
                                      END IF
-                                     cnt(i-hi,j-hj,k-ksr+1,sample) = cnt(i-hi,j-hj,k-ksr+1,sample) + weight1
-                                  END IF
+                                  END DO
                                END DO
                             END DO
-                         END DO
-                         END ASSOCIATE
+                            END ASSOCIATE
+                         ELSE
+                            ASSOCIATE (buf => output_fields(out_num)%buffer, cnt => output_fields(out_num)%counter)
+                            !$omp target teams loop collapse(3)
+                            DO k=ks, ke
+                               DO j=js, je
+                                  DO i=is, ie
+                                     IF ( mask(i-is+1+hi, j-js+1+hj, k) ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                        END IF
+                                        cnt(i-hi,j-hj,k,sample) = cnt(i-hi,j-hj,k,sample) + weight1
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+                         END IF
                       ELSE
-                         ASSOCIATE (buf => output_fields(out_num)%buffer, cnt => output_fields(out_num)%counter)
-                         !$omp target teams loop collapse(3) if(dev_post)
-                         DO k=ks, ke
-                            DO j=js, je
-                               DO i=is, ie
-                                  IF ( mask(i-is+1+hi, j-js+1+hj, k) ) THEN
-                                     IF ( pow_value /= 1 ) THEN
-                                        buf(i-hi,j-hj,k,sample) =&
-                                             & buf(i-hi,j-hj,k,sample) +&
-                                             & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
-                                     ELSE
-                                        buf(i-hi,j-hj,k,sample) =&
-                                             & buf(i-hi,j-hj,k,sample) +&
-                                             & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+!$OMP CRITICAL
+                         IF ( reduced_k_range ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer, cnt => output_fields(out_num)%counter)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( mask(i-is+1+hi, j-js+1+hj, k) ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & (field_out(i-is+1+hi, j-js+1+hj, k) * weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & field_out(i-is+1+hi, j-js+1+hj, k) * weight1
+                                        END IF
+                                        cnt(i-hi,j-hj,k-ksr+1,sample) = cnt(i-hi,j-hj,k-ksr+1,sample) + weight1
                                      END IF
-                                     cnt(i-hi,j-hj,k,sample) = cnt(i-hi,j-hj,k,sample) + weight1
-                                  END IF
+                                  END DO
                                END DO
                             END DO
-                         END DO
-                         END ASSOCIATE
+                            END ASSOCIATE
+                         ELSE
+                            ASSOCIATE (buf => output_fields(out_num)%buffer, cnt => output_fields(out_num)%counter)
+                            DO k=ks, ke
+                               DO j=js, je
+                                  DO i=is, ie
+                                     IF ( mask(i-is+1+hi, j-js+1+hj, k) ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                        END IF
+                                        cnt(i-hi,j-hj,k,sample) = cnt(i-hi,j-hj,k,sample) + weight1
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+                         END IF
+!$OMP END CRITICAL
                       END IF
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
                    END IF
                 ELSE
                    WRITE (error_string,'(a,"/",a)')&
@@ -2749,33 +2792,59 @@ END FUNCTION register_static_field
                             END DO
                          END DO
                       ELSE
-! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
-                         ASSOCIATE (buf => output_fields(out_num)%buffer)
-                         !$omp target teams loop collapse(3) if(dev_post)
-                         DO k = ksr, ker
-                            DO j = js, je
-                               DO i = is, ie
-                                  IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
-                                     IF ( mask(i-is+1+hi, j-js+1+hj, k) ) THEN
-                                        IF ( pow_value /= 1 ) THEN
-                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) =&
-                                                & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) +&
-                                                & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
+                                        IF ( mask(i-is+1+hi, j-js+1+hj, k) ) THEN
+                                           IF ( pow_value /= 1 ) THEN
+                                              buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) =&
+                                                   & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) +&
+                                                   & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                           ELSE
+                                              buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) =&
+                                                   & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) +&
+                                                   & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                           END IF
                                         ELSE
-                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) =&
-                                                & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) +&
-                                                & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = missvalue
                                         END IF
-                                     ELSE
-                                        buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = missvalue
                                      END IF
-                                  END IF
+                                  END DO
                                END DO
                             END DO
-                         END DO
-                         END ASSOCIATE
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
+                            END ASSOCIATE
+                         ELSE
+!$OMP CRITICAL
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
+                                        IF ( mask(i-is+1+hi, j-js+1+hj, k) ) THEN
+                                           IF ( pow_value /= 1 ) THEN
+                                              buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) =&
+                                                   & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) +&
+                                                   & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                           ELSE
+                                              buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) =&
+                                                   & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) +&
+                                                   & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                           END IF
+                                        ELSE
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = missvalue
+                                        END IF
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+!$OMP END CRITICAL
+                         END IF
                       ENDIF
 !$OMP CRITICAL
                       ! The number of points of the region in this post, as the loops over them would count
@@ -2806,31 +2875,55 @@ END FUNCTION register_static_field
                             END DO
                          END DO
                       ELSE
-! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
-                         ASSOCIATE (buf => output_fields(out_num)%buffer)
-                         !$omp target teams loop collapse(3) if(dev_post)
-                         DO k = ksr, ker
-                            DO j = js, je
-                               DO i = is, ie
-                                  IF ( mask(i-is+1+hi,j-js+1+hj,k) ) THEN
-                                     IF ( pow_value /= 1 ) THEN
-                                        buf(i-hi,j-hj,k-ksr+1,sample) =&
-                                             & buf(i-hi,j-hj,k-ksr+1,sample) +&
-                                             & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( mask(i-is+1+hi,j-js+1+hj,k) ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        END IF
                                      ELSE
-                                        buf(i-hi,j-hj,k-ksr+1,sample) =&
-                                             & buf(i-hi,j-hj,k-ksr+1,sample) +&
-                                             & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        buf(i-hi,j-hj,k-ksr+1,sample)= missvalue
                                      END IF
-                                  ELSE
-                                     buf(i-hi,j-hj,k-ksr+1,sample)= missvalue
-                                  END IF
+                                  END DO
                                END DO
                             END DO
-                         END DO
-                         END ASSOCIATE
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
+                            END ASSOCIATE
+                         ELSE
+!$OMP CRITICAL
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( mask(i-is+1+hi,j-js+1+hj,k) ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        END IF
+                                     ELSE
+                                        buf(i-hi,j-hj,k-ksr+1,sample)= missvalue
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+!$OMP END CRITICAL
+                         END IF
                       END IF
                    ELSE
                       IF ( debug_diag_manager ) THEN
@@ -2866,65 +2959,118 @@ END FUNCTION register_static_field
                             END DO
                          END DO
                       ELSE
-! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
-                         ASSOCIATE (buf => output_fields(out_num)%buffer)
-                         !$omp target teams loop collapse(3) if(dev_post)
-                         DO k=ks, ke
-                            DO j=js, je
-                               DO i=is, ie
-                                  IF ( mask(i-is+1+hi,j-js+1+hj,k) ) THEN
-                                     IF ( pow_value /= 1 ) THEN
-                                        buf(i-hi,j-hj,k,sample) =&
-                                             & buf(i-hi,j-hj,k,sample) +&
-                                             & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k=ks, ke
+                               DO j=js, je
+                                  DO i=is, ie
+                                     IF ( mask(i-is+1+hi,j-js+1+hj,k) ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        END IF
                                      ELSE
-                                        buf(i-hi,j-hj,k,sample) =&
-                                             & buf(i-hi,j-hj,k,sample) +&
-                                             & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        buf(i-hi,j-hj,k,sample)= missvalue
                                      END IF
-                                  ELSE
-                                     buf(i-hi,j-hj,k,sample)= missvalue
-                                  END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+                         ELSE
+!$OMP CRITICAL
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k=ks, ke
+                               DO j=js, je
+                                  DO i=is, ie
+                                     IF ( mask(i-is+1+hi,j-js+1+hj,k) ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        END IF
+                                     ELSE
+                                        buf(i-hi,j-hj,k,sample)= missvalue
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+!$OMP END CRITICAL
+                         END IF
+                      END IF
+                   END IF
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                   IF ( dev_post ) THEN
+                      IF ( need_compute .AND. .NOT.phys_window ) THEN
+                         ! Count this post if any value of the region counts (as ANY() would), in a loop that can run on
+                         ! the device, where the mask of a post from the device lives
+                         any_found = .FALSE.
+                         !$omp target teams loop collapse(3) reduction(.or.:any_found) &
+                         !$omp& map(tofrom: any_found)
+                         DO k = l_start(3), l_end(3)
+                            DO j = l_start(2)+hj, l_end(2)+hj
+                               DO i = l_start(1)+hi, l_end(1)+hi
+                                  IF ( mask(i,j,k) ) any_found = .TRUE.
                                END DO
                             END DO
                          END DO
-                         END ASSOCIATE
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
+                         IF ( any_found ) output_fields(out_num)%count_0d(sample) =&
+                              & output_fields(out_num)%count_0d(sample) + weight1
+                      ELSE
+                         ! Count this post if any value counts (as ANY() would), in a loop that can run on the device
+                         any_found = .FALSE.
+                         !$omp target teams loop collapse(3) reduction(.or.:any_found) map(tofrom: any_found)
+                         DO k=ks, ke
+                            DO j=f3, f4
+                               DO i=f1, f2
+                                  IF ( mask(i,j,k) ) any_found = .TRUE.
+                               END DO
+                            END DO
+                         END DO
+                         IF ( any_found ) output_fields(out_num)%count_0d(sample) =&
+                              & output_fields(out_num)%count_0d(sample)+weight1
                       END IF
-                   END IF
-! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
-                   IF ( need_compute .AND. .NOT.phys_window ) THEN
-                      ! Count this post if any value of the region counts (as ANY() would), in a loop that can run on
-                      ! the device, where the mask of a post from the device lives
-                      any_found = .FALSE.
-                      !$omp target teams loop collapse(3) reduction(.or.:any_found) &
-                      !$omp& map(tofrom: any_found) if(dev_post)
-                      DO k = l_start(3), l_end(3)
-                         DO j = l_start(2)+hj, l_end(2)+hj
-                            DO i = l_start(1)+hi, l_end(1)+hi
-                               IF ( mask(i,j,k) ) any_found = .TRUE.
-                            END DO
-                         END DO
-                      END DO
-                      IF ( any_found ) output_fields(out_num)%count_0d(sample) =&
-                           & output_fields(out_num)%count_0d(sample) + weight1
                    ELSE
-                      ! Count this post if any value counts (as ANY() would), in a loop that can run on the device
-                      any_found = .FALSE.
-                      !$omp target teams loop collapse(3) reduction(.or.:any_found) map(tofrom: any_found) if(dev_post)
-                      DO k=ks, ke
-                         DO j=f3, f4
-                            DO i=f1, f2
-                               IF ( mask(i,j,k) ) any_found = .TRUE.
+!$OMP CRITICAL
+                      IF ( need_compute .AND. .NOT.phys_window ) THEN
+                         ! Count this post if any value of the region counts (as ANY() would), in a loop that can run on
+                         ! the device, where the mask of a post from the device lives
+                         any_found = .FALSE.
+                         DO k = l_start(3), l_end(3)
+                            DO j = l_start(2)+hj, l_end(2)+hj
+                               DO i = l_start(1)+hi, l_end(1)+hi
+                                  IF ( mask(i,j,k) ) any_found = .TRUE.
+                               END DO
                             END DO
                          END DO
-                      END DO
-                      IF ( any_found ) output_fields(out_num)%count_0d(sample) =&
-                           & output_fields(out_num)%count_0d(sample)+weight1
+                         IF ( any_found ) output_fields(out_num)%count_0d(sample) =&
+                              & output_fields(out_num)%count_0d(sample) + weight1
+                      ELSE
+                         ! Count this post if any value counts (as ANY() would), in a loop that can run on the device
+                         any_found = .FALSE.
+                         DO k=ks, ke
+                            DO j=f3, f4
+                               DO i=f1, f2
+                                  IF ( mask(i,j,k) ) any_found = .TRUE.
+                               END DO
+                            END DO
+                         END DO
+                         IF ( any_found ) output_fields(out_num)%count_0d(sample) =&
+                              & output_fields(out_num)%count_0d(sample)+weight1
+                      END IF
+!$OMP END CRITICAL
                    END IF
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
 
                 ELSE ! missing value NOT present
                    ! The root PE warns once. The mask is only looked at if a warning could be issued, so that a post
@@ -2975,29 +3121,51 @@ END FUNCTION register_static_field
                             END DO
                          END DO
                       ELSE
-! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
-                         ASSOCIATE (buf => output_fields(out_num)%buffer)
-                         !$omp target teams loop collapse(3) if(dev_post)
-                         DO k = ksr, ker
-                            DO j = js, je
-                               DO i = is, ie
-                                  IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
-                                     IF ( pow_value /= 1 ) THEN
-                                        buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = &
-                                             & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) + &
-                                             & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
-                                     ELSE
-                                        buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = &
-                                             & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) + &
-                                             & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = &
+                                                & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) + &
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = &
+                                                & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) + &
+                                                & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                        END IF
                                      END IF
-                                  END IF
+                                  END DO
                                END DO
                             END DO
-                         END DO
-                         END ASSOCIATE
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
+                            END ASSOCIATE
+                         ELSE
+!$OMP CRITICAL
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = &
+                                                & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) + &
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = &
+                                                & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) + &
+                                                & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                        END IF
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+!$OMP END CRITICAL
+                         END IF
                       END IF
 !$OMP CRITICAL
                       DO j = js, je
@@ -3025,27 +3193,47 @@ END FUNCTION register_static_field
                                  & field_out(f1:f2,f3:f4,ksr:ker)*weight1
                          END IF
                       ELSE
-! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
-                         ksr= l_start(3)
-                         ker= l_end(3)
-                         ASSOCIATE (buf => output_fields(out_num)%buffer)
-                         !$omp target teams loop collapse(3) if(dev_post)
-                         DO k = ksr, ker
-                            DO j = js, je
-                               DO i = is, ie
-                                  IF ( pow_value /= 1 ) THEN
-                                     buf(i-hi,j-hj,k-ksr+1,sample) = buf(i-hi,j-hj,k-ksr+1,sample) + &
-                                          & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
-                                  ELSE
-                                     buf(i-hi,j-hj,k-ksr+1,sample) = buf(i-hi,j-hj,k-ksr+1,sample) + &
-                                          & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
-                                  END IF
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ksr= l_start(3)
+                            ker= l_end(3)
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( pow_value /= 1 ) THEN
+                                        buf(i-hi,j-hj,k-ksr+1,sample) = buf(i-hi,j-hj,k-ksr+1,sample) + &
+                                             & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                     ELSE
+                                        buf(i-hi,j-hj,k-ksr+1,sample) = buf(i-hi,j-hj,k-ksr+1,sample) + &
+                                             & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                     END IF
+                                  END DO
                                END DO
                             END DO
-                         END DO
-                         END ASSOCIATE
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
+                            END ASSOCIATE
+                         ELSE
+!$OMP CRITICAL
+                            ksr= l_start(3)
+                            ker= l_end(3)
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( pow_value /= 1 ) THEN
+                                        buf(i-hi,j-hj,k-ksr+1,sample) = buf(i-hi,j-hj,k-ksr+1,sample) + &
+                                             & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                     ELSE
+                                        buf(i-hi,j-hj,k-ksr+1,sample) = buf(i-hi,j-hj,k-ksr+1,sample) + &
+                                             & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+!$OMP END CRITICAL
+                         END IF
                       END IF
                    ELSE
                       IF ( debug_diag_manager ) THEN
@@ -3071,25 +3259,43 @@ END FUNCTION register_static_field
                                  & field_out(f1:f2,f3:f4,ks:ke)*weight1
                          END IF
                       ELSE
-! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
-                         ASSOCIATE (buf => output_fields(out_num)%buffer)
-                         !$omp target teams loop collapse(3) if(dev_post)
-                         DO k=ks, ke
-                            DO j=js, je
-                               DO i=is, ie
-                                  IF ( pow_value /= 1 ) THEN
-                                     buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) +&
-                                          & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
-                                  ELSE
-                                     buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) +&
-                                          & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
-                                  END IF
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k=ks, ke
+                               DO j=js, je
+                                  DO i=is, ie
+                                     IF ( pow_value /= 1 ) THEN
+                                        buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) +&
+                                             & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                     ELSE
+                                        buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) +&
+                                             & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                     END IF
+                                  END DO
                                END DO
                             END DO
-                         END DO
-                         END ASSOCIATE
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
+                            END ASSOCIATE
+                         ELSE
+!$OMP CRITICAL
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k=ks, ke
+                               DO j=js, je
+                                  DO i=is, ie
+                                     IF ( pow_value /= 1 ) THEN
+                                        buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) +&
+                                             & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                     ELSE
+                                        buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) +&
+                                             & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+!$OMP END CRITICAL
+                         END IF
                       END IF
                    END IF
 !$OMP CRITICAL
@@ -3127,57 +3333,104 @@ END FUNCTION register_static_field
                             END DO
                          END DO
                       ELSE
-! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
-                         ASSOCIATE (buf => output_fields(out_num)%buffer)
-                         !$omp target teams loop collapse(3) if(dev_post)
-                         DO k = ksr, ker
-                            DO j = js, je
-                               DO i = is, ie
-                                  IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
-                                     IF ( field_out(i-is+1+hi,j-js+1+hj,k) /= missvalue ) THEN
-                                        IF ( pow_value /= 1 ) THEN
-                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) =&
-                                                & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) +&
-                                                & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
+                                        IF ( field_out(i-is+1+hi,j-js+1+hj,k) /= missvalue ) THEN
+                                           IF ( pow_value /= 1 ) THEN
+                                              buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) =&
+                                                   & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) +&
+                                                   & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                           ELSE
+                                              buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) =&
+                                                   & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) +&
+                                                   & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                           END IF
                                         ELSE
-                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) =&
-                                                & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) +&
-                                                & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = missvalue
                                         END IF
-                                     ELSE
-                                        buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = missvalue
                                      END IF
-                                  END IF
+                                  END DO
                                END DO
                             END DO
-                         END DO
-                         END ASSOCIATE
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
-                      END IF
-! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
-                      ! The number of points of the region in this post, as the loops over them would count
-                      output_fields(out_num)%num_elements(sample) = output_fields(out_num)%num_elements(sample) + &
-                           & MAX(0, MIN(ie, i_hi) - MAX(is, i_lo) + 1) * MAX(0, MIN(je, j_hi) - MAX(js, j_lo) + 1) &
-                           & * (l_end(3) - l_start(3) + 1)
-                      IF ( .NOT.phys_window ) THEN
-                         ! Count this post if any value counts (as the early exit did), in a loop that can run on the
-                         ! device
-                         any_found = .FALSE.
-                         !$omp target teams loop collapse(3) reduction(.or.:any_found) &
-                         !$omp& map(tofrom: any_found) if(dev_post)
-                         DO k = ksr, ker
-                            DO j = l_start(2)+hj, l_end(2)+hj
-                               DO i = l_start(1)+hi, l_end(1)+hi
-                                  IF ( field_out(i,j,k) /= missvalue ) any_found = .TRUE.
+                            END ASSOCIATE
+                         ELSE
+!$OMP CRITICAL
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
+                                        IF ( field_out(i-is+1+hi,j-js+1+hj,k) /= missvalue ) THEN
+                                           IF ( pow_value /= 1 ) THEN
+                                              buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) =&
+                                                   & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) +&
+                                                   & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                           ELSE
+                                              buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) =&
+                                                   & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) +&
+                                                   & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                           END IF
+                                        ELSE
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = missvalue
+                                        END IF
+                                     END IF
+                                  END DO
                                END DO
                             END DO
-                         END DO
-                         IF ( any_found ) output_fields(out_num)%count_0d(sample) = &
-                              & output_fields(out_num)%count_0d(sample) + weight1
+                            END ASSOCIATE
+!$OMP END CRITICAL
+                         END IF
                       END IF
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                      IF ( dev_post ) THEN
+                         ! The number of points of the region in this post, as the loops over them would count
+                         output_fields(out_num)%num_elements(sample) = output_fields(out_num)%num_elements(sample) + &
+                              & MAX(0, MIN(ie, i_hi) - MAX(is, i_lo) + 1) * MAX(0, MIN(je, j_hi) - MAX(js, j_lo) + 1) &
+                              & * (l_end(3) - l_start(3) + 1)
+                         IF ( .NOT.phys_window ) THEN
+                            ! Count this post if any value counts (as the early exit did), in a loop that can run on the
+                            ! device
+                            any_found = .FALSE.
+                            !$omp target teams loop collapse(3) reduction(.or.:any_found) &
+                            !$omp& map(tofrom: any_found)
+                            DO k = ksr, ker
+                               DO j = l_start(2)+hj, l_end(2)+hj
+                                  DO i = l_start(1)+hi, l_end(1)+hi
+                                     IF ( field_out(i,j,k) /= missvalue ) any_found = .TRUE.
+                                  END DO
+                               END DO
+                            END DO
+                            IF ( any_found ) output_fields(out_num)%count_0d(sample) = &
+                                 & output_fields(out_num)%count_0d(sample) + weight1
+                         END IF
+                      ELSE
+!$OMP CRITICAL
+                         ! The number of points of the region in this post, as the loops over them would count
+                         output_fields(out_num)%num_elements(sample) = output_fields(out_num)%num_elements(sample) + &
+                              & MAX(0, MIN(ie, i_hi) - MAX(is, i_lo) + 1) * MAX(0, MIN(je, j_hi) - MAX(js, j_lo) + 1) &
+                              & * (l_end(3) - l_start(3) + 1)
+                         IF ( .NOT.phys_window ) THEN
+                            ! Count this post if any value counts (as the early exit did), in a loop that can run on the
+                            ! device
+                            any_found = .FALSE.
+                            DO k = ksr, ker
+                               DO j = l_start(2)+hj, l_end(2)+hj
+                                  DO i = l_start(1)+hi, l_end(1)+hi
+                                     IF ( field_out(i,j,k) /= missvalue ) any_found = .TRUE.
+                                  END DO
+                               END DO
+                            END DO
+                            IF ( any_found ) output_fields(out_num)%count_0d(sample) = &
+                                 & output_fields(out_num)%count_0d(sample) + weight1
+                         END IF
+!$OMP END CRITICAL
+                      END IF
                    ELSE IF ( reduced_k_range ) THEN
                       if( numthreads>1 .AND. phys_window ) then
                          ksr= l_start(3)
@@ -3203,50 +3456,91 @@ END FUNCTION register_static_field
                             END DO
                          END DO
                       else
-! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
-                         ksr= l_start(3)
-                         ker= l_end(3)
-                         ASSOCIATE (buf => output_fields(out_num)%buffer)
-                         !$omp target teams loop collapse(3) if(dev_post)
-                         DO k = ksr, ker
-                            DO j = js, je
-                               DO i = is, ie
-                                  IF ( field_out(i-is+1+hi,j-js+1+hj,k) /= missvalue ) THEN
-                                     IF ( pow_value /= 1 ) THEN
-                                        buf(i-hi,j-hj,k-ksr+1,sample) =&
-                                             & buf(i-hi,j-hj,k-ksr+1,sample) +&
-                                             & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ksr= l_start(3)
+                            ker= l_end(3)
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( field_out(i-is+1+hi,j-js+1+hj,k) /= missvalue ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        END IF
                                      ELSE
-                                        buf(i-hi,j-hj,k-ksr+1,sample) =&
-                                             & buf(i-hi,j-hj,k-ksr+1,sample) +&
-                                             & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        buf(i-hi,j-hj,k-ksr+1,sample) = missvalue
                                      END IF
-                                  ELSE
-                                     buf(i-hi,j-hj,k-ksr+1,sample) = missvalue
-                                  END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+                         ELSE
+!$OMP CRITICAL
+                            ksr= l_start(3)
+                            ker= l_end(3)
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( field_out(i-is+1+hi,j-js+1+hj,k) /= missvalue ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        END IF
+                                     ELSE
+                                        buf(i-hi,j-hj,k-ksr+1,sample) = missvalue
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+!$OMP END CRITICAL
+                         END IF
+                      END IF
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                      IF ( dev_post ) THEN
+                         ! Count this post if any value counts (as the early exit did), in a loop that can run on the
+                         ! device
+                         any_found = .FALSE.
+                         !$omp target teams loop collapse(3) reduction(.or.:any_found) map(tofrom: any_found)
+                         DO k = ksr, ker
+                            DO j = f3, f4
+                               DO i = f1, f2
+                                  IF ( field_out(i,j,k) /= missvalue ) any_found = .TRUE.
                                END DO
                             END DO
                          END DO
-                         END ASSOCIATE
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
-                      END IF
-! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
-                      ! Count this post if any value counts (as the early exit did), in a loop that can run on the
-                      ! device
-                      any_found = .FALSE.
-                      !$omp target teams loop collapse(3) reduction(.or.:any_found) map(tofrom: any_found) if(dev_post)
-                      DO k = ksr, ker
-                         DO j = f3, f4
-                            DO i = f1, f2
-                               IF ( field_out(i,j,k) /= missvalue ) any_found = .TRUE.
+                         IF ( any_found ) output_fields(out_num)%count_0d(sample) = &
+                              & output_fields(out_num)%count_0d(sample) + weight1
+                      ELSE
+!$OMP CRITICAL
+                         ! Count this post if any value counts (as the early exit did), in a loop that can run on the
+                         ! device
+                         any_found = .FALSE.
+                         DO k = ksr, ker
+                            DO j = f3, f4
+                               DO i = f1, f2
+                                  IF ( field_out(i,j,k) /= missvalue ) any_found = .TRUE.
+                               END DO
                             END DO
                          END DO
-                      END DO
-                      IF ( any_found ) output_fields(out_num)%count_0d(sample) = &
-                           & output_fields(out_num)%count_0d(sample) + weight1
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
+                         IF ( any_found ) output_fields(out_num)%count_0d(sample) = &
+                              & output_fields(out_num)%count_0d(sample) + weight1
+!$OMP END CRITICAL
+                      END IF
                    ELSE
                       IF ( debug_diag_manager ) THEN
                          CALL update_bounds(out_num, is-hi, ie-hi, js-hj, je-hj, ks, ke)
@@ -3281,47 +3575,85 @@ END FUNCTION register_static_field
                             END DO
                          END DO
                       ELSE
-! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
-                         ASSOCIATE (buf => output_fields(out_num)%buffer)
-                         !$omp target teams loop collapse(3) if(dev_post)
-                         DO k=ks, ke
-                            DO j=js, je
-                               DO i=is, ie
-                                  IF ( field_out(i-is+1+hi,j-js+1+hj,k) /= missvalue )  THEN
-                                     IF ( pow_value /= 1 ) THEN
-                                        buf(i-hi,j-hj,k,sample) =&
-                                             & buf(i-hi,j-hj,k,sample) +&
-                                             & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k=ks, ke
+                               DO j=js, je
+                                  DO i=is, ie
+                                     IF ( field_out(i-is+1+hi,j-js+1+hj,k) /= missvalue )  THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        END IF
                                      ELSE
-                                        buf(i-hi,j-hj,k,sample) =&
-                                             & buf(i-hi,j-hj,k,sample) +&
-                                             & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        buf(i-hi,j-hj,k,sample) = missvalue
                                      END IF
-                                  ELSE
-                                     buf(i-hi,j-hj,k,sample) = missvalue
-                                  END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+                         ELSE
+!$OMP CRITICAL
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k=ks, ke
+                               DO j=js, je
+                                  DO i=is, ie
+                                     IF ( field_out(i-is+1+hi,j-js+1+hj,k) /= missvalue )  THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        END IF
+                                     ELSE
+                                        buf(i-hi,j-hj,k,sample) = missvalue
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+!$OMP END CRITICAL
+                         END IF
+                      END IF
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                      IF ( dev_post ) THEN
+                         ! Count this post if any value counts (as ANY() would), in a loop that can run on the device
+                         any_found = .FALSE.
+                         !$omp target teams loop collapse(3) reduction(.or.:any_found) map(tofrom: any_found)
+                         DO k=ks, ke
+                            DO j=f3, f4
+                               DO i=f1, f2
+                                  IF ( field_out(i,j,k) /= missvalue ) any_found = .TRUE.
                                END DO
                             END DO
                          END DO
-                         END ASSOCIATE
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
-                      END IF
-! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
-                      ! Count this post if any value counts (as ANY() would), in a loop that can run on the device
-                      any_found = .FALSE.
-                      !$omp target teams loop collapse(3) reduction(.or.:any_found) map(tofrom: any_found) if(dev_post)
-                      DO k=ks, ke
-                         DO j=f3, f4
-                            DO i=f1, f2
-                               IF ( field_out(i,j,k) /= missvalue ) any_found = .TRUE.
+                         IF ( any_found ) output_fields(out_num)%count_0d(sample) =&
+                              & output_fields(out_num)%count_0d(sample)+weight1
+                      ELSE
+!$OMP CRITICAL
+                         ! Count this post if any value counts (as ANY() would), in a loop that can run on the device
+                         any_found = .FALSE.
+                         DO k=ks, ke
+                            DO j=f3, f4
+                               DO i=f1, f2
+                                  IF ( field_out(i,j,k) /= missvalue ) any_found = .TRUE.
+                               END DO
                             END DO
                          END DO
-                      END DO
-                      IF ( any_found ) output_fields(out_num)%count_0d(sample) =&
-                           & output_fields(out_num)%count_0d(sample)+weight1
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
+                         IF ( any_found ) output_fields(out_num)%count_0d(sample) =&
+                              & output_fields(out_num)%count_0d(sample)+weight1
+!$OMP END CRITICAL
+                      END IF
                    END IF
                 ELSE ! no missing value defined, No mask
                    IF ( need_compute ) THEN
@@ -3345,29 +3677,51 @@ END FUNCTION register_static_field
                             END DO
                          END DO
                       ELSE
-! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
-                         ASSOCIATE (buf => output_fields(out_num)%buffer)
-                         !$omp target teams loop collapse(3) if(dev_post)
-                         DO k = ksr, ker
-                            DO j = js, je
-                               DO i = is, ie
-                                  IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
-                                     IF ( pow_value /= 1 ) THEN
-                                        buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = &
-                                             & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) + &
-                                             & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
-                                     ELSE
-                                        buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = &
-                                             & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) + &
-                                             & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = &
+                                                & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) + &
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = &
+                                                & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) + &
+                                                & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                        END IF
                                      END IF
-                                  END IF
+                                  END DO
                                END DO
                             END DO
-                         END DO
-                         END ASSOCIATE
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
+                            END ASSOCIATE
+                         ELSE
+!$OMP CRITICAL
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = &
+                                                & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) + &
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = &
+                                                & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) + &
+                                                & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                        END IF
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+!$OMP END CRITICAL
+                         END IF
                       END IF
 
 !$OMP CRITICAL
@@ -3391,25 +3745,43 @@ END FUNCTION register_static_field
                                  & field_out(f1:f2,f3:f4,ksr:ker)*weight1
                          END IF
                       ELSE
-! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
-                         ASSOCIATE (buf => output_fields(out_num)%buffer)
-                         !$omp target teams loop collapse(3) if(dev_post)
-                         DO k = ksr, ker
-                            DO j = js, je
-                               DO i = is, ie
-                                  IF ( pow_value /= 1 ) THEN
-                                     buf(i-hi,j-hj,k-ksr+1,sample) = buf(i-hi,j-hj,k-ksr+1,sample) + &
-                                          & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
-                                  ELSE
-                                     buf(i-hi,j-hj,k-ksr+1,sample) = buf(i-hi,j-hj,k-ksr+1,sample) + &
-                                          & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
-                                  END IF
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( pow_value /= 1 ) THEN
+                                        buf(i-hi,j-hj,k-ksr+1,sample) = buf(i-hi,j-hj,k-ksr+1,sample) + &
+                                             & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                     ELSE
+                                        buf(i-hi,j-hj,k-ksr+1,sample) = buf(i-hi,j-hj,k-ksr+1,sample) + &
+                                             & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                     END IF
+                                  END DO
                                END DO
                             END DO
-                         END DO
-                         END ASSOCIATE
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
+                            END ASSOCIATE
+                         ELSE
+!$OMP CRITICAL
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( pow_value /= 1 ) THEN
+                                        buf(i-hi,j-hj,k-ksr+1,sample) = buf(i-hi,j-hj,k-ksr+1,sample) + &
+                                             & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                     ELSE
+                                        buf(i-hi,j-hj,k-ksr+1,sample) = buf(i-hi,j-hj,k-ksr+1,sample) + &
+                                             & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+!$OMP END CRITICAL
+                         END IF
                       END IF
                    ELSE
                       IF ( debug_diag_manager ) THEN
@@ -3435,25 +3807,43 @@ END FUNCTION register_static_field
                                  & field_out(f1:f2,f3:f4,ks:ke)*weight1
                          END IF
                       ELSE
-! A lock, not OMP CRITICAL: nvfortran 26.9 compiles a target loop inside a critical into a sequential kernel
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_set_lock(diag_send_lock)
-                         ASSOCIATE (buf => output_fields(out_num)%buffer)
-                         !$omp target teams loop collapse(3) if(dev_post)
-                         DO k=ks, ke
-                            DO j=js, je
-                               DO i=is, ie
-                                  IF ( pow_value /= 1 ) THEN
-                                     buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) +&
-                                          & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
-                                  ELSE
-                                     buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) +&
-                                          & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
-                                  END IF
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k=ks, ke
+                               DO j=js, je
+                                  DO i=is, ie
+                                     IF ( pow_value /= 1 ) THEN
+                                        buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) +&
+                                             & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                     ELSE
+                                        buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) +&
+                                             & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                     END IF
+                                  END DO
                                END DO
                             END DO
-                         END DO
-                         END ASSOCIATE
-!$  IF ( numthreads /= 1 .OR. active_omp_level > 1 ) CALL omp_unset_lock(diag_send_lock)
+                            END ASSOCIATE
+                         ELSE
+!$OMP CRITICAL
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k=ks, ke
+                               DO j=js, je
+                                  DO i=is, ie
+                                     IF ( pow_value /= 1 ) THEN
+                                        buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) +&
+                                             & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                     ELSE
+                                        buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) +&
+                                             & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+!$OMP END CRITICAL
+                         END IF
                       END IF
                    END IF
 !$OMP CRITICAL
@@ -4924,7 +5314,6 @@ END FUNCTION register_static_field
 !$  default_device = omp_get_default_device()
 !$  num_devices = omp_get_num_devices()
 !$  device_posts = default_device >= 0 .AND. default_device < num_devices
-!$  CALL omp_init_lock(diag_send_lock)
 
     ! Determine pack_size from how many bytes a real value has (how compiled)
     pack_size = SIZE(TRANSFER(0.0_DblKind, (/0.0, 0.0, 0.0, 0.0/)))
