@@ -1149,8 +1149,6 @@ subroutine buffer_delete_device_r4(buff)
   !$omp target exit data map(delete: buff)
 end subroutine buffer_delete_device_r4
 
-#endif
-
 !> @brief Maps the weights of a buffer with a mask that changes over time to the device (a plain dummy keeps
 !! derived-type components out of the map clauses).
 subroutine weight_enter_device(weight_sum)
@@ -1176,4 +1174,5 @@ subroutine weight_delete_device(weight_sum)
   !$omp target exit data map(delete: weight_sum)
 end subroutine weight_delete_device
 
+#endif
 end module fms_diag_output_buffer_mod
