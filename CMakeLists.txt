@@ -92,6 +92,12 @@ find_package(NetCDF REQUIRED COMPONENTS C Fortran)
 # Check compilers support for OpenMP and OpenACC directives, if requested
 if (OPENMP)
   find_package(OpenMP REQUIRED COMPONENTS C Fortran)
+  # gfortran on aarch64 Linux lowers simple OpenMP reductions (e.g. reduction(.or.:x) in the diag_manager) to
+  # atomic compare-and-swap calls into libgcc (__aarch64_cas4_relax). Some toolchains don't provide those helpers
+  # when linking, so inline the atomics instead.
+  if (CMAKE_Fortran_COMPILER_ID MATCHES "GNU" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$" AND NOT APPLE)
+    string(APPEND CMAKE_Fortran_FLAGS " -mno-outline-atomics")
+  endif()
 endif()
 
 if (OPENACC)
