@@ -40,8 +40,8 @@ same_nc () {
           skip {if ($0 ~ /;[ ]*$/) skip=0; next} {print}' \
           > "$(dirname "$f")/dump_$(basename "$f")" || return 1
       done
-      cmp "$(dirname "$1")/dump_$(basename "$1")" "$(dirname "$2")/dump_$(basename "$2")" ;;
-    *) cmp "$1" "$2" ;;
+      same_bytes "$(dirname "$1")/dump_$(basename "$1")" "$(dirname "$2")/dump_$(basename "$2")" ;;
+    *) same_bytes "$1" "$2" ;;
   esac
 }
 

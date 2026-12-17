@@ -2354,10 +2354,14 @@ END FUNCTION register_static_field
                & TRIM(input_fields(diag_field_id)%module_name)//'/'//TRIM(output_fields(out_num)%output_name)//&
                & ' cannot be posted from the device: '//TRIM(reason), FATAL)
           IF ( .NOT.output_fields(out_num)%buffer_on_device ) THEN
-             !$omp target enter data map(to: output_fields(out_num)%buffer)
+             ASSOCIATE (b => output_fields(out_num)%buffer)
+                !$omp target enter data map(to: b)
+             END ASSOCIATE
              ! The counts of a variable mask are on the device with the buffer (they only exist for a time average)
              IF ( input_fields(diag_field_id)%mask_variant .AND. average ) THEN
-                !$omp target enter data map(to: output_fields(out_num)%counter)
+                ASSOCIATE (b => output_fields(out_num)%counter)
+                   !$omp target enter data map(to: b)
+                END ASSOCIATE
              END IF
              output_fields(out_num)%buffer_on_device = .TRUE.
           END IF
@@ -5059,7 +5063,9 @@ END FUNCTION register_static_field
 
     ! The output below uses the host copy of the buffer.
     IF ( dev ) THEN
-       !$omp target update from(output_fields(out_num)%buffer)
+       ASSOCIATE (b => output_fields(out_num)%buffer)
+          !$omp target update from(b)
+       END ASSOCIATE
        output_fields(out_num)%buffer_host_current = .TRUE.
     END IF
 
@@ -5272,10 +5278,14 @@ END FUNCTION register_static_field
     ! Release the device copies of the buffers of fields posted from the device.
     DO out_num = 1, num_output_fields
        IF ( output_fields(out_num)%buffer_on_device ) THEN
-          !$omp target exit data map(delete: output_fields(out_num)%buffer)
+          ASSOCIATE (b => output_fields(out_num)%buffer)
+             !$omp target exit data map(delete: b)
+          END ASSOCIATE
           IF ( input_fields(output_fields(out_num)%input_field)%mask_variant .AND. &
                & output_fields(out_num)%time_average ) THEN
-             !$omp target exit data map(delete: output_fields(out_num)%counter)
+             ASSOCIATE (b => output_fields(out_num)%counter)
+                !$omp target exit data map(delete: b)
+             END ASSOCIATE
           END IF
           output_fields(out_num)%buffer_on_device = .FALSE.
           output_fields(out_num)%buffer_host_current = .TRUE.

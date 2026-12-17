@@ -53,7 +53,7 @@ test_expect_success "send_data of whole fields from four threads" '
 test_expect_success "the means from four threads are those from one thread" '
   n=0
   for f in threads_1/thr_mean.nc*; do
-    cmp $f threads_4/$(basename $f) || exit 1
+    same_bytes $f threads_4/$(basename $f) || exit 1
     n=$((n+1))
   done
   test $n -ge 1

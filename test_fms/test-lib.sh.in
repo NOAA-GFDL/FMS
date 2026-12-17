@@ -333,3 +333,10 @@ output_dir () {
   mkdir "$TEST_NAME-files"
   cd "$TEST_NAME-files"
 }
+
+# Succeeds if the two files have the same checksum and size. It uses cksum, as cmp and diff are not in every
+# build environment (the CI containers don't have them).
+same_bytes () {
+  test -f "$1" && test -f "$2" || { echo "same_bytes: $1 or $2 does not exist" >&2; return 1; }
+  [ "$(cksum < "$1")" = "$(cksum < "$2")" ] || { echo "same_bytes: $1 and $2 differ" >&2; return 1; }
+}

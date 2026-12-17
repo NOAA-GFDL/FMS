@@ -40,8 +40,8 @@ same_nc () {
           skip {if ($0 ~ /;[ ]*$/) skip=0; next} {print}' \
           > "$(dirname "$f")/dump_$(basename "$f")" || return 1
       done
-      cmp "$(dirname "$1")/dump_$(basename "$1")" "$(dirname "$2")/dump_$(basename "$2")" ;;
-    *) cmp "$1" "$2" ;;
+      same_bytes "$(dirname "$1")/dump_$(basename "$1")" "$(dirname "$2")/dump_$(basename "$2")" ;;
+    *) same_bytes "$1" "$2" ;;
   esac
 }
 
@@ -168,12 +168,12 @@ test_expect_success "device and host output are identical, 4 PEs" '
     n=$((n+1))
   done
   test $n -ge 100
-  cmp host_np4/warnfile.000000.out device_np4/warnfile.000000.out
+  same_bytes host_np4/warnfile.000000.out device_np4/warnfile.000000.out
 '
 test_expect_success "device and host warnings are identical" '
   grep -q "is outside the range" host/warnfile.000000.out &&
   grep -q "Mask will be ignored" host/warnfile.000000.out &&
-  cmp host/warnfile.000000.out device/warnfile.000000.out
+  same_bytes host/warnfile.000000.out device/warnfile.000000.out
 '
 test_expect_success "an out of range value is fatal on the device if the host is" '
   for mode in host device; do
@@ -187,9 +187,9 @@ test_expect_success "an out of range value is fatal on the device if the host is
   done
   # The text of the message is the same
   for mode in host device; do
-    grep "is outside the range" fatal_$mode/out.txt | head -1 > fatal_$mode/msg.txt
+    grep -a "is outside the range" fatal_$mode/out.txt | head -1 > fatal_$mode/msg.txt
   done
-  cmp fatal_host/msg.txt fatal_device/msg.txt
+  same_bytes fatal_host/msg.txt fatal_device/msg.txt
 '
 
 test_expect_success "regional output with a variable mask is fatal on the device if it is on the host" '
@@ -201,9 +201,9 @@ test_expect_success "regional output with a variable mask is fatal on the device
     printf "&test_diag_on_device_nml\n on_device = $dev\n/\n&diag_manager_nml\n$sizes/\n" > fatal_mv_$mode/input.nml
     if (cd fatal_mv_$mode && mpirun -n 1 ../../test_diag_on_device > out.txt 2>&1) ; then exit 1 ; fi
     grep -q "regional output NOT supported with mask_variant" fatal_mv_$mode/out.txt || exit 1
-    grep "regional output NOT supported with mask_variant" fatal_mv_$mode/out.txt | head -1 > fatal_mv_$mode/msg.txt
+    grep -a "regional output NOT supported with mask_variant" fatal_mv_$mode/out.txt | head -1 > fatal_mv_$mode/msg.txt
   done
-  cmp fatal_mv_host/msg.txt fatal_mv_device/msg.txt
+  same_bytes fatal_mv_host/msg.txt fatal_mv_device/msg.txt
 '
 
 # Posts that a post from the device does not support are fatal with on_device, and work from the host.
@@ -255,6 +255,6 @@ test_expect_success "output with on_device ignored is identical to host output" 
     n=$((n+1))
   done
   test $n -ge 8
-  cmp host_nodev/warnfile.000000.out device_nodev/warnfile.000000.out
+  same_bytes host_nodev/warnfile.000000.out device_nodev/warnfile.000000.out
 '
 test_done
