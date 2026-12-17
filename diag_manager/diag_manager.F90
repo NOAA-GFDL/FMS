@@ -283,6 +283,8 @@ use platform_mod
 #include<file_version.h>
 
   type(time_type) :: Time_end
+  LOGICAL :: device_posts = .FALSE. !< True if OpenMP target regions run on a device. Otherwise send_data
+                                    !! ignores on_device, as the host holds the data and runs the target regions.
 
   !> @brief Send data over to output fields.
   !!
@@ -377,6 +379,19 @@ use platform_mod
      MODULE PROCEDURE diag_field_add_attribute_1d
      MODULE PROCEDURE diag_field_add_attribute_0d
   END INTERFACE diag_field_add_attribute
+
+  !> Make the data of a send_data argument available on the OpenMP device for the post: copied there if it is not,
+  !! and used as it is if it is.
+  INTERFACE device_map
+     MODULE PROCEDURE device_map_r4_2d, device_map_r8_2d, device_map_logical_2d
+     MODULE PROCEDURE device_map_r4_3d, device_map_r8_3d, device_map_logical_3d
+  END INTERFACE device_map
+
+  !> Undo device_map. The device copy is dropped only if device_map made it.
+  INTERFACE device_unmap
+     MODULE PROCEDURE device_unmap_r4_2d, device_unmap_r8_2d, device_unmap_logical_2d
+     MODULE PROCEDURE device_unmap_r4_3d, device_unmap_r8_3d, device_unmap_logical_3d
+  END INTERFACE device_unmap
 
 !> @addtogroup diag_manager_mod
 !> @{
@@ -1159,6 +1174,11 @@ END FUNCTION register_static_field
 
        ! Reset to false in register_field if this is not static
        output_fields(out_num)%static = .TRUE.
+       ! A static field is not output on a schedule, but send_data compares its last_output with the time of the
+       ! post and skips the post if it is later, so the times must not be left undefined.
+       output_fields(out_num)%last_output = set_time(0, 0)
+       output_fields(out_num)%next_output = set_time(0, 0)
+       output_fields(out_num)%next_next_output = set_time(0, 0)
        ! check if time average is true for static field
        IF ( .NOT.dynamic1 .AND. output_fields(out_num)%time_ops ) THEN
           WRITE (msg,'(a,"/",a)') TRIM(module_name), TRIM(field_name)
@@ -1584,41 +1604,80 @@ END FUNCTION register_static_field
 
   !> @return true if send is successful
   LOGICAL FUNCTION send_data_2d(diag_field_id, field, time, is_in, js_in, &
-       & mask, rmask, ie_in, je_in, weight, err_msg)
+       & mask, rmask, ie_in, je_in, weight, err_msg, on_device)
     INTEGER, INTENT(in) :: diag_field_id
-    CLASS(*), INTENT(in), DIMENSION(:,:) :: field
+    CLASS(*), INTENT(in), DIMENSION(:,:), TARGET :: field
     CLASS(*), INTENT(in), OPTIONAL :: weight
     TYPE (time_type), INTENT(in), OPTIONAL :: time
     INTEGER, INTENT(in), OPTIONAL :: is_in, js_in, ie_in, je_in
     LOGICAL, INTENT(in), DIMENSION(:,:), OPTIONAL :: mask
-    CLASS(*), INTENT(in), DIMENSION(:,:),OPTIONAL :: rmask
+    CLASS(*), INTENT(in), DIMENSION(:,:),OPTIONAL, TARGET :: rmask
     CHARACTER(len=*), INTENT(out), OPTIONAL :: err_msg
+    LOGICAL, INTENT(in), OPTIONAL :: on_device !< If true, the output buffers are updated on the OpenMP device
+                                               !! from field, mask and rmask, which must be contiguous. An array
+                                               !! that is on the device is used as it is, so its device copy
+                                               !! must be current. An array that is not is copied there for
+                                               !! the post. The default is false. It is ignored if OpenMP
+                                               !! target regions run on the host. A field that has been posted
+                                               !! with it must always be, and it is fatal to post from several
+                                               !! host OpenMP threads, or with use_refactored_send or
+                                               !! debug_diag_manager. The modern diag manager also does not
+                                               !! take posts that it buffers (in blocks, or of a field
+                                               !! registered with multiple_send_data).
 
     CLASS(*), ALLOCATABLE :: field_out(:,:,:) !< Local copy of field
     LOGICAL, DIMENSION(SIZE(field,1),SIZE(field,2),1) ::  mask_out !< Local copy of mask
+    REAL(kind=r4_kind), POINTER :: field_r4(:,:), rmask_r4(:,:) !< field or rmask with lower bounds of 1
+    REAL(kind=r8_kind), POINTER :: field_r8(:,:), rmask_r8(:,:) !< field or rmask with lower bounds of 1
+    LOGICAL :: dev_post !< True if the data were posted from the device
+    INTEGER :: i, j, n1, n2
 
     ! If diag_field_id is < 0 it means that this field is not registered, simply return
     IF ( diag_field_id <= 0 ) THEN
        send_data_2d = .FALSE.
        RETURN
     END IF
+    dev_post = .FALSE.
+    IF ( PRESENT(on_device) ) dev_post = on_device .AND. device_posts
+    n1 = SIZE(field,1)
+    n2 = SIZE(field,2)
 
-    ! First copy the data to a three d array with last element 1
+    ! First copy the data to a three d array with last element 1. For a post from the device, the copies of the
+    ! data and the mask are made on the device. Bounds remapping gives the pointers lower bounds of 1, which
+    ! nvfortran does not give polymorphic dummies.
     SELECT TYPE (field)
     TYPE IS (real(kind=r4_kind))
-       allocate(real(r4_kind) :: field_out(SIZE(field,1),SIZE(field,2),1))
+       allocate(real(r4_kind) :: field_out(n1,n2,1))
        select type(field_out)
          type is (real(r4_kind))
-           field_out(:, :, 1) = field
+           IF ( dev_post ) CALL device_alloc_r4_3d(field_out)
+           field_r4(1:,1:) => field
+           IF ( dev_post ) CALL device_map(field_r4)
+           !$omp target teams loop collapse(2) if(dev_post)
+           DO j = 1, n2
+              DO i = 1, n1
+                 field_out(i,j,1) = field_r4(i,j)
+              END DO
+           END DO
+           IF ( dev_post ) CALL device_unmap(field_r4)
          class default
            call error_mesg('diag_manager_mod::send_data_2d', &
                & 'Error allocating field out as real(r4_kind)', FATAL)
        end select
     TYPE IS (real(kind=r8_kind))
-       allocate(real(r8_kind) :: field_out(SIZE(field,1),SIZE(field,2),1))
+       allocate(real(r8_kind) :: field_out(n1,n2,1))
        select type(field_out)
          type is (real(r8_kind))
-           field_out(:, :, 1) = field
+           IF ( dev_post ) CALL device_alloc_r8_3d(field_out)
+           field_r8(1:,1:) => field
+           IF ( dev_post ) CALL device_map(field_r8)
+           !$omp target teams loop collapse(2) if(dev_post)
+           DO j = 1, n2
+              DO i = 1, n1
+                 field_out(i,j,1) = field_r8(i,j)
+              END DO
+           END DO
+           IF ( dev_post ) CALL device_unmap(field_r8)
          class default
            call error_mesg('diag_manager_mod::send_data_2d', &
                & 'Error allocating field out as real(r8_kind)', FATAL)
@@ -1629,18 +1688,47 @@ END FUNCTION register_static_field
     END SELECT
 
     ! Default values for mask
+    IF ( dev_post ) CALL device_alloc_logical_3d(mask_out)
     IF ( PRESENT(mask) ) THEN
-       mask_out(:, :, 1) = mask
+       IF ( dev_post ) CALL device_map(mask)
+       !$omp target teams loop collapse(2) if(dev_post)
+       DO j = 1, n2
+          DO i = 1, n1
+             mask_out(i,j,1) = mask(i,j)
+          END DO
+       END DO
+       IF ( dev_post ) CALL device_unmap(mask)
     ELSE
-       mask_out = .TRUE.
+       !$omp target teams loop collapse(2) if(dev_post)
+       DO j = 1, n2
+          DO i = 1, n1
+             mask_out(i,j,1) = .TRUE.
+          END DO
+       END DO
     END IF
 
     IF ( PRESENT(rmask) ) THEN
        SELECT TYPE (rmask)
        TYPE IS (real(kind=r4_kind))
-          WHERE ( rmask < 0.5_r4_kind ) mask_out(:, :, 1) = .FALSE.
+          rmask_r4(1:,1:) => rmask
+          IF ( dev_post ) CALL device_map(rmask_r4)
+          !$omp target teams loop collapse(2) if(dev_post)
+          DO j = 1, n2
+             DO i = 1, n1
+                IF ( rmask_r4(i,j) < 0.5_r4_kind ) mask_out(i,j,1) = .FALSE.
+             END DO
+          END DO
+          IF ( dev_post ) CALL device_unmap(rmask_r4)
        TYPE IS (real(kind=r8_kind))
-          WHERE ( rmask < 0.5_r8_kind ) mask_out(:, :, 1) = .FALSE.
+          rmask_r8(1:,1:) => rmask
+          IF ( dev_post ) CALL device_map(rmask_r8)
+          !$omp target teams loop collapse(2) if(dev_post)
+          DO j = 1, n2
+             DO i = 1, n1
+                IF ( rmask_r8(i,j) < 0.5_r8_kind ) mask_out(i,j,1) = .FALSE.
+             END DO
+          END DO
+          IF ( dev_post ) CALL device_unmap(rmask_r8)
        CLASS DEFAULT
           CALL error_mesg ('diag_manager_mod::send_data_2d',&
                & 'The rmask is not one of the supported types of real(kind=4) or real(kind=8)', FATAL)
@@ -1649,45 +1737,123 @@ END FUNCTION register_static_field
 
     IF ( PRESENT(mask) .OR. PRESENT(rmask) ) THEN
        send_data_2d = diag_send_data(diag_field_id, field_out, time, is_in=is_in, js_in=js_in, ks_in=1,&
-            & mask=mask_out, ie_in=ie_in, je_in=je_in, ke_in=1, weight=weight, err_msg=err_msg)
+            & mask=mask_out, ie_in=ie_in, je_in=je_in, ke_in=1, weight=weight, err_msg=err_msg, on_device=dev_post)
     ELSE
        send_data_2d = diag_send_data(diag_field_id, field_out, time, is_in=is_in, js_in=js_in, ks_in=1,&
-            & ie_in=ie_in, je_in=je_in, ke_in=1, weight=weight, err_msg=err_msg)
+            & ie_in=ie_in, je_in=je_in, ke_in=1, weight=weight, err_msg=err_msg, on_device=dev_post)
+    END IF
+
+    IF ( dev_post ) THEN
+       SELECT TYPE (field_out)
+       TYPE IS (real(kind=r4_kind))
+          CALL device_delete_r4_3d(field_out)
+       TYPE IS (real(kind=r8_kind))
+          CALL device_delete_r8_3d(field_out)
+       END SELECT
+       CALL device_delete_logical_3d(mask_out)
     END IF
   END FUNCTION send_data_2d
 
   !> @return true if send is successful
   LOGICAL FUNCTION send_data_3d(diag_field_id, field, time, is_in, js_in, ks_in, &
-             & mask, rmask, ie_in, je_in, ke_in, weight, err_msg)
+             & mask, rmask, ie_in, je_in, ke_in, weight, err_msg, on_device)
     INTEGER, INTENT(in) :: diag_field_id
-    CLASS(*), DIMENSION(:,:,:), INTENT(in) :: field
+    CLASS(*), DIMENSION(:,:,:), INTENT(in), TARGET :: field
     CLASS(*), INTENT(in), OPTIONAL :: weight
     TYPE (time_type), INTENT(in), OPTIONAL :: time
     INTEGER, INTENT(in), OPTIONAL :: is_in, js_in, ks_in,ie_in,je_in, ke_in
     LOGICAL, DIMENSION(:,:,:), INTENT(in), OPTIONAL :: mask
-    CLASS(*), DIMENSION(:,:,:), INTENT(in), OPTIONAL :: rmask
+    CLASS(*), DIMENSION(:,:,:), INTENT(in), OPTIONAL, TARGET :: rmask
     CHARACTER(len=*), INTENT(out), OPTIONAL :: err_msg
+    LOGICAL, INTENT(in), OPTIONAL :: on_device !< If true, the output buffers are updated on the OpenMP device
+                                               !! from field, mask and rmask, which must be contiguous. An array
+                                               !! that is on the device is used as it is, so its device copy
+                                               !! must be current. An array that is not is copied there for
+                                               !! the post. The default is false. It is ignored if OpenMP
+                                               !! target regions run on the host. A field that has been posted
+                                               !! with it must always be, and it is fatal to post from several
+                                               !! host OpenMP threads, or with use_refactored_send or
+                                               !! debug_diag_manager. The modern diag manager also does not
+                                               !! take posts that it buffers (in blocks, or of a field
+                                               !! registered with multiple_send_data).
+
+    REAL(kind=r4_kind), POINTER :: field_r4(:,:,:), rmask_r4(:,:,:) !< field or rmask with lower bounds of 1
+    REAL(kind=r8_kind), POINTER :: field_r8(:,:,:), rmask_r8(:,:,:) !< field or rmask with lower bounds of 1
+    LOGICAL :: dev_post  !< True if the data were posted from the device
+    LOGICAL :: dev_mask  !< True if the post is from the device and a logical mask was passed
+    LOGICAL :: dev_rmask !< True if the post is from the device and an rmask was passed
+
+    ! diag_send_data reads field, mask and rmask in target regions. Copy them to the device for the whole post
+    ! if they are not there.
+    dev_post = .FALSE. ; dev_mask = .FALSE. ; dev_rmask = .FALSE.
+    IF ( PRESENT(on_device) ) THEN
+       dev_post = on_device .AND. device_posts
+       dev_mask = dev_post .AND. PRESENT(mask)
+       dev_rmask = dev_post .AND. PRESENT(rmask)
+    END IF
+    IF ( dev_post ) THEN
+       SELECT TYPE (field)
+       TYPE IS (real(kind=r4_kind))
+          field_r4(1:,1:,1:) => field
+          CALL device_map(field_r4)
+       TYPE IS (real(kind=r8_kind))
+          field_r8(1:,1:,1:) => field
+          CALL device_map(field_r8)
+       END SELECT
+    END IF
+    IF ( dev_mask ) CALL device_map(mask)
+    IF ( dev_rmask ) THEN
+       SELECT TYPE (rmask)
+       TYPE IS (real(kind=r4_kind))
+          rmask_r4(1:,1:,1:) => rmask
+          CALL device_map(rmask_r4)
+       TYPE IS (real(kind=r8_kind))
+          rmask_r8(1:,1:,1:) => rmask
+          CALL device_map(rmask_r8)
+       END SELECT
+    END IF
 
     if (present(mask) .and. present(rmask)) then
       send_data_3d = diag_send_data(diag_field_id, field, time=time, is_in=is_in, js_in=js_in, ks_in=ks_in, &
                                mask=mask, rmask=rmask, ie_in=ie_in, je_in=je_in, ke_in=ke_in, weight=weight, &
-                               err_msg=err_msg)
+                               err_msg=err_msg, on_device=on_device)
     elseif (present(rmask)) then
       send_data_3d = diag_send_data(diag_field_id, field, time=time, is_in=is_in, js_in=js_in, ks_in=ks_in, &
-                               rmask=rmask, ie_in=ie_in, je_in=je_in, ke_in=ke_in, weight=weight, err_msg=err_msg)
+                               rmask=rmask, ie_in=ie_in, je_in=je_in, ke_in=ke_in, weight=weight, err_msg=err_msg, &
+                               on_device=on_device)
     elseif (present(mask)) then
       send_data_3d = diag_send_data(diag_field_id, field, time=time, is_in=is_in, js_in=js_in, ks_in=ks_in, &
-                               mask=mask, ie_in=ie_in, je_in=je_in, ke_in=ke_in, weight=weight, err_msg=err_msg)
+                               mask=mask, ie_in=ie_in, je_in=je_in, ke_in=ke_in, weight=weight, err_msg=err_msg, &
+                               on_device=on_device)
     else
       send_data_3d = diag_send_data(diag_field_id, field, time=time, is_in=is_in, js_in=js_in, ks_in=ks_in, &
-                               ie_in=ie_in, je_in=je_in, ke_in=ke_in, weight=weight, err_msg=err_msg)
+                               ie_in=ie_in, je_in=je_in, ke_in=ke_in, weight=weight, err_msg=err_msg, &
+                               on_device=on_device)
     endif
+
+    IF ( dev_post ) THEN
+       SELECT TYPE (field)
+       TYPE IS (real(kind=r4_kind))
+          CALL device_unmap(field_r4)
+       TYPE IS (real(kind=r8_kind))
+          CALL device_unmap(field_r8)
+       END SELECT
+    END IF
+    IF ( dev_mask ) CALL device_unmap(mask)
+    IF ( dev_rmask ) THEN
+       SELECT TYPE (rmask)
+       TYPE IS (real(kind=r4_kind))
+          CALL device_unmap(rmask_r4)
+       TYPE IS (real(kind=r8_kind))
+          CALL device_unmap(rmask_r8)
+       END SELECT
+    END IF
   END FUNCTION send_data_3d
 
   !> @return true if send is successful
 !TODO documentation, separate the old and new
   LOGICAL FUNCTION diag_send_data(diag_field_id, field, time, is_in, js_in, ks_in, &
-             & mask, rmask, ie_in, je_in, ke_in, weight, err_msg)
+             & mask, rmask, ie_in, je_in, ke_in, weight, err_msg, on_device)
     INTEGER, INTENT(in) :: diag_field_id
     CLASS(*), DIMENSION(:,:,:), INTENT(in),TARGET :: field
     CLASS(*), INTENT(in), OPTIONAL :: weight
@@ -1696,6 +1862,17 @@ END FUNCTION register_static_field
     LOGICAL, DIMENSION(:,:,:), INTENT(in), OPTIONAL, target :: mask
     CLASS(*), DIMENSION(:,:,:), INTENT(in), OPTIONAL, target :: rmask
     CHARACTER(len=*), INTENT(out), OPTIONAL :: err_msg
+    LOGICAL, INTENT(in), OPTIONAL :: on_device !< If true, the output buffers are updated on the OpenMP device
+                                               !! from field, mask and rmask, which must be contiguous. An array
+                                               !! that is on the device is used as it is, so its device copy
+                                               !! must be current. An array that is not is copied there for
+                                               !! the post. The default is false. It is ignored if OpenMP
+                                               !! target regions run on the host. A field that has been posted
+                                               !! with it must always be, and it is fatal to post from several
+                                               !! host OpenMP threads, or with use_refactored_send or
+                                               !! debug_diag_manager. The modern diag manager also does not
+                                               !! take posts that it buffers (in blocks, or of a field
+                                               !! registered with multiple_send_data).
 
     REAL :: weight1
     REAL :: missvalue
@@ -1734,6 +1911,19 @@ END FUNCTION register_static_field
     class(*), allocatable, dimension(:,:,:,:) :: rmask_remap !< 4d remapped array
     REAL(kind=r4_kind), POINTER, DIMENSION(:,:,:) :: rmask_ptr_r4 !< A pointer to r4 type of rmask
     REAL(kind=r8_kind), POINTER, DIMENSION(:,:,:) :: rmask_ptr_r8 !<A pointer to r8 type of rmask
+    REAL(kind=r4_kind), POINTER, DIMENSION(:,:,:) :: field_ptr_r4 !< field with lower bounds of 1, if r4
+    REAL(kind=r8_kind), POINTER, DIMENSION(:,:,:) :: field_ptr_r8 !< field with lower bounds of 1, if r8
+    LOGICAL :: any_found !< True if a value of the post counts towards count_0d
+    LOGICAL :: oor_found !< True if a value of the post is outside the valid range
+    INTEGER :: i_lo, i_hi !< Range in i of the region of regional output, in indices of the post
+    INTEGER :: j_lo, j_hi !< Range in j of the region of regional output, in indices of the post
+    LOGICAL :: mask_all !< True if the mask of the post does not mask any value
+    REAL :: oor_lower !< Lower end of the valid range
+    REAL :: oor_upper !< Upper end of the valid range
+    REAL :: oor_min !< Smallest value of the post that is not masked
+    REAL :: oor_max !< Largest value of the post that is not masked
+    LOGICAL :: dev_post !< True if the data were posted from the device
+    CHARACTER(len=128) :: reason !< Why a post from the device is not supported
 
     TYPE(fmsDiagOutfieldIndex_type), ALLOCATABLE:: ofield_index_cfg !<Instance used in calling math functions.
     TYPE(fmsDiagOutfield_type), ALLOCATABLE:: ofield_cfg !<Instance  used in calling math functions.
@@ -1765,18 +1955,43 @@ END FUNCTION register_static_field
 !!$       first_send_data_call = .FALSE.
 !!$    END IF
 
-    ! First copy the data to a three d array
+    dev_post = .FALSE.
+    IF ( PRESENT(on_device) ) dev_post = on_device .AND. device_posts
+
+    ! First copy the data to a three d array. For a post from the device, the copies of the data and the masks
+    ! are made on the device.
+    n1 = SIZE(field, 1)
+    n2 = SIZE(field, 2)
+    n3 = SIZE(field, 3)
     ALLOCATE(field_out(SIZE(field,1),SIZE(field,2),SIZE(field,3)), STAT=status)
     IF ( status .NE. 0 ) THEN
        WRITE (err_msg_local, FMT='("Unable to allocate field_out(",I5,",",I5,",",I5,"). (STAT: ",I5,")")')&
             & SIZE(field,1), SIZE(field,2), SIZE(field,3), status
        IF ( fms_error_handler('diag_manager_mod::send_data_3d', err_msg_local, err_msg) ) RETURN
     END IF
+    IF ( dev_post ) CALL device_alloc_real_3d(field_out)
     SELECT TYPE (field)
     TYPE IS (real(kind=r4_kind))
-       field_out = field
+       ! Bounds remapping gives the pointer lower bounds of 1 (see rmask_ptr_r4 below).
+       field_ptr_r4(1:,1:,1:) => field
+       !$omp target teams loop collapse(3) if(dev_post)
+       DO k = 1, n3
+          DO j = 1, n2
+             DO i = 1, n1
+                field_out(i,j,k) = field_ptr_r4(i,j,k)
+             END DO
+          END DO
+       END DO
     TYPE IS (real(kind=r8_kind))
-       field_out = real(field)
+       field_ptr_r8(1:,1:,1:) => field
+       !$omp target teams loop collapse(3) if(dev_post)
+       DO k = 1, n3
+          DO j = 1, n2
+             DO i = 1, n1
+                field_out(i,j,k) = real(field_ptr_r8(i,j,k))
+             END DO
+          END DO
+       END DO
     CLASS DEFAULT
        CALL error_mesg ('diag_manager_mod::send_data_3d',&
             & 'The field is not one of the supported types (real(kind=4) or real(kind=8)). '//&
@@ -1785,15 +2000,29 @@ END FUNCTION register_static_field
   ! Split old and modern2023 here
   modern_if: iF (use_modern_diag) then
     field_name = fms_diag_object%fms_get_field_name_from_id(diag_field_id)
-    call copy_3d_to_4d(field, field_remap, trim(field_name)//"'s data")
-    if (present(rmask)) call copy_3d_to_4d(rmask, rmask_remap, trim(field_name)//"'s mask")
+    call copy_3d_to_4d(field, field_remap, trim(field_name)//"'s data", dev_post)
+    if (present(rmask)) call copy_3d_to_4d(rmask, rmask_remap, trim(field_name)//"'s mask", dev_post)
     if (present(mask)) then
       allocate(mask_remap(1:size(mask,1), 1:size(mask,2), 1:size(mask,3), 1))
-      mask_remap(:,:,:,1) = mask
+      if (dev_post) call device_alloc_logical_4d(mask_remap)
+      !$omp target teams loop collapse(3) if(dev_post)
+      do k = 1, n3
+        do j = 1, n2
+          do i = 1, n1
+            mask_remap(i,j,k,1) = mask(i,j,k)
+          enddo
+        enddo
+      enddo
     endif
     call fms_diag_object%fms_diag_accept_data(diag_field_id, field_remap, mask_remap, rmask_remap, &
                                                           time, is_in, js_in, ks_in, ie_in, je_in, ke_in, weight, &
-                                                          err_msg)
+                                                          err_msg, on_device=dev_post)
+    if (dev_post) then
+      call device_delete_real_3d(field_out)
+      call device_delete_class_4d(field_remap)
+      if (allocated(mask_remap)) call device_delete_logical_4d(mask_remap)
+      if (allocated(rmask_remap)) call device_delete_class_4d(rmask_remap)
+    endif
     deallocate (field_remap)
     if (allocated(mask_remap)) deallocate(mask_remap)
     if (allocated(rmask_remap)) deallocate(rmask_remap)
@@ -1806,10 +2035,26 @@ END FUNCTION register_static_field
        IF ( fms_error_handler('diag_manager_mod::send_data_3d', err_msg_local, err_msg) ) RETURN
     END IF
 
+    IF ( dev_post ) CALL device_alloc_logical_3d(oor_mask)
+
     IF ( PRESENT(mask) ) THEN
-       oor_mask = mask
+       !$omp target teams loop collapse(3) if(dev_post)
+       DO k = 1, n3
+          DO j = 1, n2
+             DO i = 1, n1
+                oor_mask(i,j,k) = mask(i,j,k)
+             END DO
+          END DO
+       END DO
     ELSE
-       oor_mask = .TRUE.
+       !$omp target teams loop collapse(3) if(dev_post)
+       DO k = 1, n3
+          DO j = 1, n2
+             DO i = 1, n1
+                oor_mask(i,j,k) = .TRUE.
+             END DO
+          END DO
+       END DO
     END IF
 
     rmask_ptr_r4  => null()
@@ -1817,13 +2062,30 @@ END FUNCTION register_static_field
     IF ( PRESENT(rmask) ) THEN
        SELECT TYPE (rmask)
        TYPE IS (real(kind=r4_kind))
-          WHERE ( rmask < 0.5_r4_kind ) oor_mask = .FALSE.
           rmask_threshold = 0.5_r4_kind
-          rmask_ptr_r4  => rmask
+          ! Bounds remapping gives the pointer lower bounds of 1, as an assumed-shape dummy should have.
+          ! nvfortran keeps the actual argument's lower bounds for polymorphic dummies, so rmask itself
+          ! may not start at 1.
+          rmask_ptr_r4(1:,1:,1:) => rmask
+          !$omp target teams loop collapse(3) if(dev_post)
+          DO k = 1, n3
+             DO j = 1, n2
+                DO i = 1, n1
+                   IF ( rmask_ptr_r4(i,j,k) < 0.5_r4_kind ) oor_mask(i,j,k) = .FALSE.
+                END DO
+             END DO
+          END DO
        TYPE IS (real(kind=r8_kind))
-          WHERE ( rmask < 0.5_r8_kind ) oor_mask = .FALSE.
           rmask_threshold = 0.5_r8_kind
-          rmask_ptr_r8 => rmask
+          rmask_ptr_r8(1:,1:,1:) => rmask
+          !$omp target teams loop collapse(3) if(dev_post)
+          DO k = 1, n3
+             DO j = 1, n2
+                DO i = 1, n1
+                   IF ( rmask_ptr_r8(i,j,k) < 0.5_r8_kind ) oor_mask(i,j,k) = .FALSE.
+                END DO
+             END DO
+          END DO
        CLASS DEFAULT
           CALL error_mesg ('diag_manager_mod::send_data_3d',&
                & 'The rmask is not one of the supported types of real(kind=4) or real(kind=8)', FATAL)
@@ -1844,6 +2106,7 @@ END FUNCTION register_static_field
     IF ( PRESENT(ie_in) ) THEN
        IF ( .NOT.PRESENT(is_in) ) THEN
           IF ( fms_error_handler('diag_manager_mod::send_data_3d', 'ie_in present without is_in', err_msg) ) THEN
+             IF ( dev_post ) CALL device_release(field_out, oor_mask)
              DEALLOCATE(field_out)
              DEALLOCATE(oor_mask)
              RETURN
@@ -1852,6 +2115,7 @@ END FUNCTION register_static_field
        IF ( PRESENT(js_in) .AND. .NOT.PRESENT(je_in) ) THEN
           IF ( fms_error_handler('diag_manager_modsend_data_3d',&
                & 'is_in and ie_in present, but js_in present without je_in', err_msg) ) THEN
+             IF ( dev_post ) CALL device_release(field_out, oor_mask)
              DEALLOCATE(field_out)
              DEALLOCATE(oor_mask)
              RETURN
@@ -1861,6 +2125,7 @@ END FUNCTION register_static_field
     IF ( PRESENT(je_in) ) THEN
        IF ( .NOT.PRESENT(js_in) ) THEN
           IF ( fms_error_handler('diag_manager_mod::send_data_3d', 'je_in present without js_in', err_msg) ) THEN
+             IF ( dev_post ) CALL device_release(field_out, oor_mask)
              DEALLOCATE(field_out)
              DEALLOCATE(oor_mask)
              RETURN
@@ -1869,6 +2134,7 @@ END FUNCTION register_static_field
        IF ( PRESENT(is_in) .AND. .NOT.PRESENT(ie_in) ) THEN
           IF ( fms_error_handler('diag_manager_mod::send_data_3d',&
                & 'js_in and je_in present, but is_in present without ie_in', err_msg)) THEN
+             IF ( dev_post ) CALL device_release(field_out, oor_mask)
              DEALLOCATE(field_out)
              DEALLOCATE(oor_mask)
              RETURN
@@ -1896,6 +2162,7 @@ END FUNCTION register_static_field
     IF ( MOD(twohi,2) /= 0 ) THEN
        IF ( fms_error_handler('diag_manager_mod::send_data_3d', 'non-symmetric halos in first dimension', &
           & err_msg) ) THEN
+          IF ( dev_post ) CALL device_release(field_out, oor_mask)
           DEALLOCATE(field_out)
           DEALLOCATE(oor_mask)
           RETURN
@@ -1905,6 +2172,7 @@ END FUNCTION register_static_field
     IF ( MOD(twohj,2) /= 0 ) THEN
        IF ( fms_error_handler('diag_manager_mod::send_data_3d', 'non-symmetric halos in second dimension', &
           & err_msg) ) THEN
+          IF ( dev_post ) CALL device_release(field_out, oor_mask)
           DEALLOCATE(field_out)
           DEALLOCATE(oor_mask)
           RETURN
@@ -1964,16 +2232,51 @@ END FUNCTION register_static_field
     ! Issue a warning if any value in field is outside the valid range
     IF ( input_fields(diag_field_id)%range_present ) THEN
        IF ( ISSUE_OOR_WARNINGS .OR. OOR_WARNINGS_FATAL ) THEN
-          WRITE (error_string, '("[",ES14.5E3,",",ES14.5E3,"]")')&
-               & input_fields(diag_field_id)%range(1:2)
-          WRITE (error_string1, '("(Min: ",ES14.5E3,", Max: ",ES14.5E3, ")")')&
-                  & MINVAL(field_out(f1:f2,f3:f4,ks:ke),MASK=oor_mask(f1:f2,f3:f4,ks:ke)),&
-                  & MAXVAL(field_out(f1:f2,f3:f4,ks:ke),MASK=oor_mask(f1:f2,f3:f4,ks:ke))
+          ! Look for a value outside the range in loops that can run on the device. Only if there is one, the
+          ! smallest and largest values are needed for the message.
+          oor_lower = input_fields(diag_field_id)%range(1)
+          oor_upper = input_fields(diag_field_id)%range(2)
+          oor_found = .FALSE.
           IF ( missvalue_present ) THEN
-             IF ( ANY(oor_mask(f1:f2,f3:f4,ks:ke) .AND.&
-                  &   ((field_out(f1:f2,f3:f4,ks:ke) < input_fields(diag_field_id)%range(1) .OR.&
-                  &     field_out(f1:f2,f3:f4,ks:ke) > input_fields(diag_field_id)%range(2)).AND.&
-                  &     field_out(f1:f2,f3:f4,ks:ke) .NE. missvalue)) ) THEN
+             !$omp target teams loop collapse(3) reduction(.or.:oor_found) map(tofrom: oor_found) if(dev_post)
+             DO k=ks, ke
+                DO j=f3, f4
+                   DO i=f1, f2
+                      IF ( oor_mask(i,j,k) .AND. (field_out(i,j,k) < oor_lower .OR. field_out(i,j,k) > oor_upper) &
+                           & .AND. field_out(i,j,k) .NE. missvalue ) oor_found = .TRUE.
+                   END DO
+                END DO
+             END DO
+          ELSE
+             !$omp target teams loop collapse(3) reduction(.or.:oor_found) map(tofrom: oor_found) if(dev_post)
+             DO k=ks, ke
+                DO j=f3, f4
+                   DO i=f1, f2
+                      IF ( oor_mask(i,j,k) .AND. (field_out(i,j,k) < oor_lower .OR. field_out(i,j,k) > oor_upper) ) &
+                           & oor_found = .TRUE.
+                   END DO
+                END DO
+             END DO
+          END IF
+          IF ( oor_found ) THEN
+             oor_min = HUGE(oor_min)
+             oor_max = -HUGE(oor_max)
+             !$omp target teams loop collapse(3) reduction(min:oor_min) reduction(max:oor_max) &
+             !$omp& map(tofrom: oor_min, oor_max) if(dev_post)
+             DO k=ks, ke
+                DO j=f3, f4
+                   DO i=f1, f2
+                      IF ( oor_mask(i,j,k) ) THEN
+                         oor_min = MIN(oor_min, field_out(i,j,k))
+                         oor_max = MAX(oor_max, field_out(i,j,k))
+                      END IF
+                   END DO
+                END DO
+             END DO
+             WRITE (error_string, '("[",ES14.5E3,",",ES14.5E3,"]")')&
+                  & input_fields(diag_field_id)%range(1:2)
+             WRITE (error_string1, '("(Min: ",ES14.5E3,", Max: ",ES14.5E3, ")")') oor_min, oor_max
+             IF ( missvalue_present ) THEN
                 ! <ERROR STATUS="WARNING/FATAL">
                 !   A value for <module_name> in field <field_name> (Min: <min_val>, Max: <max_val>)
                 !   is outside the range [<lower_val>,<upper_val>] and not equal to the missing
@@ -1987,11 +2290,7 @@ END FUNCTION register_static_field
                      &' is outside the range '//TRIM(error_string)//',&
                      & and not equal to the missing value.',&
                      &OOR_WARNING)
-             END IF
-          ELSE
-             IF ( ANY(oor_mask(f1:f2,f3:f4,ks:ke) .AND.&
-                  &   (field_out(f1:f2,f3:f4,ks:ke) < input_fields(diag_field_id)%range(1) .OR.&
-                  &    field_out(f1:f2,f3:f4,ks:ke) > input_fields(diag_field_id)%range(2))) ) THEN
+             ELSE
                 ! <ERROR STATUS="WARNING/FATAL">
                 !   A value for <module_name> in field <field_name> (Min: <min_val>, Max: <max_val>)
                 !   is outside the range [<lower_val>,<upper_val>].
@@ -2047,9 +2346,39 @@ END FUNCTION register_static_field
           output_fields(out_num)%phys_window = .FALSE.
        END IF
        phys_window = output_fields(out_num)%phys_window
+       ! The buffers of a field posted from the device live on the device: its first post copies the buffer there,
+       ! and from then on the device copy holds the current values. count_0d stays on the host.
+       IF ( dev_post ) THEN
+          reason = device_post_unsupported(numthreads, active_omp_level)
+          IF ( LEN_TRIM(reason) > 0 ) CALL error_mesg('diag_manager_mod::send_data', 'module/output_field '//&
+               & TRIM(input_fields(diag_field_id)%module_name)//'/'//TRIM(output_fields(out_num)%output_name)//&
+               & ' cannot be posted from the device: '//TRIM(reason), FATAL)
+          IF ( .NOT.output_fields(out_num)%buffer_on_device ) THEN
+             ASSOCIATE (b => output_fields(out_num)%buffer)
+                !$omp target enter data map(to: b)
+             END ASSOCIATE
+             ! The counts of a variable mask are on the device with the buffer (they only exist for a time average)
+             IF ( input_fields(diag_field_id)%mask_variant .AND. average ) THEN
+                ASSOCIATE (b => output_fields(out_num)%counter)
+                   !$omp target enter data map(to: b)
+                END ASSOCIATE
+             END IF
+             output_fields(out_num)%buffer_on_device = .TRUE.
+          END IF
+          output_fields(out_num)%buffer_host_current = .FALSE.
+       ELSE IF ( output_fields(out_num)%buffer_on_device ) THEN
+          CALL error_mesg('diag_manager_mod::send_data', 'module/output_field '//&
+               & TRIM(input_fields(diag_field_id)%module_name)//'/'//TRIM(output_fields(out_num)%output_name)//&
+               & ' has been posted from the device, so it must always be posted with on_device=.true.', FATAL)
+       END IF
        IF ( need_compute ) THEN
           l_start = output_fields(out_num)%output_grid%l_start_indx
           l_end = output_fields(out_num)%output_grid%l_end_indx
+          ! The same range as scalars, for loops that can run on the device
+          i_lo = l_start(1)+hi
+          i_hi = l_end(1)+hi
+          j_lo = l_start(2)+hj
+          j_hi = l_end(2)+hj
        END IF
 
        ! compute the diurnal index
@@ -2101,6 +2430,7 @@ END FUNCTION register_static_field
                 & TRIM(output_fields(out_num)%output_name)
              IF ( fms_error_handler('diag_manager_mod::send_data_3d', 'module/output_field '//TRIM(error_string)//&
                 & ', time must be present when output frequency = EVERY_TIME', err_msg)) THEN
+                IF ( dev_post ) CALL device_release(field_out, oor_mask)
                 DEALLOCATE(field_out)
                 DEALLOCATE(oor_mask)
                 RETURN
@@ -2113,6 +2443,7 @@ END FUNCTION register_static_field
                & TRIM(output_fields(out_num)%output_name)
           IF ( fms_error_handler('diag_manager_mod::send_data_3d', 'module/output_field '//TRIM(error_string)//&
                & ', time must be present for nonstatic field', err_msg)) THEN
+             IF ( dev_post ) CALL device_release(field_out, oor_mask)
              DEALLOCATE(field_out)
              DEALLOCATE(oor_mask)
              RETURN
@@ -2133,6 +2464,7 @@ END FUNCTION register_static_field
                            & TRIM(output_fields(out_num)%output_name)
                       IF ( fms_error_handler('diag_manager_mod::send_data_3d', 'module/output_field '//&
                            & TRIM(error_string)//' is skipped one time level in output data', err_msg)) THEN
+                         IF ( dev_post ) CALL device_release(field_out, oor_mask)
                          DEALLOCATE(field_out)
                          DEALLOCATE(oor_mask)
                          RETURN
@@ -2145,6 +2477,7 @@ END FUNCTION register_static_field
                    IF ( mpp_pe() .EQ. mpp_root_pe() ) THEN
                       IF(fms_error_handler('diag_manager_mod::send_data_3d','module/output_field '//TRIM(error_string)&
                            & //', write EMPTY buffer', err_msg)) THEN
+                         IF ( dev_post ) CALL device_release(field_out, oor_mask)
                          DEALLOCATE(field_out)
                          DEALLOCATE(oor_mask)
                          RETURN
@@ -2165,6 +2498,7 @@ END FUNCTION register_static_field
           CALL check_bounds_are_exact_dynamic(out_num, diag_field_id, Time, err_msg=err_msg_local)
           IF ( err_msg_local /= '' ) THEN
              IF ( fms_error_handler('diag_manager_mod::send_data_3d', err_msg_local, err_msg) ) THEN
+                IF ( dev_post ) CALL device_release(field_out, oor_mask)
                 DEALLOCATE(field_out)
                 DEALLOCATE(oor_mask)
                 RETURN
@@ -2192,6 +2526,7 @@ END FUNCTION register_static_field
             IF (mf_result .eqv. .FALSE.) THEN
               DEALLOCATE(ofield_index_cfg)
               DEALLOCATE(ofield_cfg)
+               IF ( dev_post ) CALL device_release(field_out, oor_mask)
                DEALLOCATE(field_out)
                DEALLOCATE(oor_mask)
                RETURN
@@ -2204,6 +2539,7 @@ END FUNCTION register_static_field
             IF (mf_result .eqv. .FALSE.) THEN
               DEALLOCATE(ofield_index_cfg)
               DEALLOCATE(ofield_cfg)
+               IF ( dev_post ) CALL device_release(field_out, oor_mask)
                DEALLOCATE(field_out)
                DEALLOCATE(oor_mask)
                RETURN
@@ -2214,6 +2550,7 @@ END FUNCTION register_static_field
           CALL check_bounds_are_exact_static(out_num, diag_field_id, err_msg=err_msg_local)
           IF ( err_msg_local /= '' ) THEN
               IF ( fms_error_handler('diag_manager_mod::send_data_3d', err_msg_local, err_msg)) THEN
+                IF ( dev_post ) CALL device_release(field_out, oor_mask)
                 DEALLOCATE(field_out)
                 DEALLOCATE(oor_mask)
                 RETURN
@@ -2260,6 +2597,7 @@ END FUNCTION register_static_field
                      & TRIM(output_fields(out_num)%output_name)
                 IF ( fms_error_handler('diag_manager_mod::send_data_3d', 'module/output_field '//TRIM(error_string)//&
                      & ', regional output NOT supported with mask_variant', err_msg)) THEN
+                   IF ( dev_post ) CALL device_release(field_out, oor_mask)
                    DEALLOCATE(field_out)
                    DEALLOCATE(oor_mask)
                    RETURN
@@ -2275,6 +2613,7 @@ END FUNCTION register_static_field
                       CALL check_out_of_bounds(out_num, diag_field_id, err_msg=err_msg_local)
                       IF ( err_msg_local /= '' ) THEN
                          IF ( fms_error_handler('diag_manager_mod::send_data_3d', err_msg_local, err_msg) ) THEN
+                            IF ( dev_post ) CALL device_release(field_out, oor_mask)
                             DEALLOCATE(field_out)
                             DEALLOCATE(oor_mask)
                             RETURN
@@ -2325,50 +2664,100 @@ END FUNCTION register_static_field
                          END DO
                       END IF
                    ELSE
-!$OMP CRITICAL
-                      IF ( reduced_k_range ) THEN
-                         DO k= ksr, ker
-                            k1= k - ksr + 1
-                            DO j=js, je
-                               DO i=is, ie
-                                  IF ( mask(i-is+1+hi, j-js+1+hj, k) ) THEN
-                                     IF ( pow_value /= 1 ) THEN
-                                        output_fields(out_num)%buffer(i-hi,j-hj,k1,sample) =&
-                                             & output_fields(out_num)%buffer(i-hi,j-hj,k1,sample) +&
-                                             & (field_out(i-is+1+hi, j-js+1+hj, k) * weight1)**(pow_value)
-                                     ELSE
-                                        output_fields(out_num)%buffer(i-hi,j-hj,k1,sample) =&
-                                             & output_fields(out_num)%buffer(i-hi,j-hj,k1,sample) +&
-                                             & field_out(i-is+1+hi, j-js+1+hj, k) * weight1
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                      IF ( dev_post ) THEN
+                         IF ( reduced_k_range ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer, cnt => output_fields(out_num)%counter)
+                            !$omp target teams loop collapse(3)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( mask(i-is+1+hi, j-js+1+hj, k) ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & (field_out(i-is+1+hi, j-js+1+hj, k) * weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & field_out(i-is+1+hi, j-js+1+hj, k) * weight1
+                                        END IF
+                                        cnt(i-hi,j-hj,k-ksr+1,sample) = cnt(i-hi,j-hj,k-ksr+1,sample) + weight1
                                      END IF
-                                     output_fields(out_num)%counter(i-hi,j-hj,k1,sample) =&
-                                          & output_fields(out_num)%counter(i-hi,j-hj,k1,sample) + weight1
-                                  END IF
+                                  END DO
                                END DO
                             END DO
-                         END DO
+                            END ASSOCIATE
+                         ELSE
+                            ASSOCIATE (buf => output_fields(out_num)%buffer, cnt => output_fields(out_num)%counter)
+                            !$omp target teams loop collapse(3)
+                            DO k=ks, ke
+                               DO j=js, je
+                                  DO i=is, ie
+                                     IF ( mask(i-is+1+hi, j-js+1+hj, k) ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                        END IF
+                                        cnt(i-hi,j-hj,k,sample) = cnt(i-hi,j-hj,k,sample) + weight1
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+                         END IF
                       ELSE
-                         DO k=ks, ke
-                            DO j=js, je
-                               DO i=is, ie
-                                  IF ( mask(i-is+1+hi, j-js+1+hj, k) ) THEN
-                                     IF ( pow_value /= 1 ) THEN
-                                        output_fields(out_num)%buffer(i-hi,j-hj,k,sample) =&
-                                             & output_fields(out_num)%buffer(i-hi,j-hj,k,sample) +&
-                                             & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
-                                     ELSE
-                                        output_fields(out_num)%buffer(i-hi,j-hj,k,sample) =&
-                                             & output_fields(out_num)%buffer(i-hi,j-hj,k,sample) +&
-                                             & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+!$OMP CRITICAL
+                         IF ( reduced_k_range ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer, cnt => output_fields(out_num)%counter)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( mask(i-is+1+hi, j-js+1+hj, k) ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & (field_out(i-is+1+hi, j-js+1+hj, k) * weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & field_out(i-is+1+hi, j-js+1+hj, k) * weight1
+                                        END IF
+                                        cnt(i-hi,j-hj,k-ksr+1,sample) = cnt(i-hi,j-hj,k-ksr+1,sample) + weight1
                                      END IF
-                                     output_fields(out_num)%counter(i-hi,j-hj,k,sample) =&
-                                          &output_fields(out_num)%counter(i-hi,j-hj,k,sample) + weight1
-                                  END IF
+                                  END DO
                                END DO
                             END DO
-                         END DO
-                      END IF
+                            END ASSOCIATE
+                         ELSE
+                            ASSOCIATE (buf => output_fields(out_num)%buffer, cnt => output_fields(out_num)%counter)
+                            DO k=ks, ke
+                               DO j=js, je
+                                  DO i=is, ie
+                                     IF ( mask(i-is+1+hi, j-js+1+hj, k) ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                        END IF
+                                        cnt(i-hi,j-hj,k,sample) = cnt(i-hi,j-hj,k,sample) + weight1
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+                         END IF
 !$OMP END CRITICAL
+                      END IF
                    END IF
                 ELSE
                    WRITE (error_string,'(a,"/",a)')&
@@ -2376,6 +2765,7 @@ END FUNCTION register_static_field
                         & TRIM(output_fields(out_num)%output_name)
                    IF(fms_error_handler('diag_manager_mod::send_data_3d', 'module/output_field '//TRIM(error_string)//&
                         & ', variable mask but no missing value defined', err_msg)) THEN
+                      IF ( dev_post ) CALL device_release(field_out, oor_mask)
                       DEALLOCATE(field_out)
                       DEALLOCATE(oor_mask)
                       RETURN
@@ -2387,6 +2777,7 @@ END FUNCTION register_static_field
                      & TRIM(output_fields(out_num)%output_name)
                 IF(fms_error_handler('diag_manager_mod::send_data_3d','module/output_field '//TRIM(error_string)//&
                      & ', variable mask but no mask given', err_msg)) THEN
+                   IF ( dev_post ) CALL device_release(field_out, oor_mask)
                    DEALLOCATE(field_out)
                    DEALLOCATE(oor_mask)
                    RETURN
@@ -2423,44 +2814,65 @@ END FUNCTION register_static_field
                             END DO
                          END DO
                       ELSE
-!$OMP CRITICAL
-                         DO k = l_start(3), l_end(3)
-                            k1 = k-l_start(3)+1
-                            DO j = js, je
-                               DO i = is, ie
-                                  IF ( l_start(1)+hi <= i .AND. i <= l_end(1)+hi .AND. l_start(2)+hj <= j .AND. &
-                                     & j <= l_end(2)+hj ) THEN
-                                     i1 = i-l_start(1)-hi+1
-                                     j1=  j-l_start(2)-hj+1
-                                     IF ( mask(i-is+1+hi, j-js+1+hj, k) ) THEN
-                                        IF ( pow_value /= 1 ) THEN
-                                           output_fields(out_num)%buffer(i1,j1,k1,sample) =&
-                                                & output_fields(out_num)%buffer(i1,j1,k1,sample) +&
-                                                & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
+                                        IF ( mask(i-is+1+hi, j-js+1+hj, k) ) THEN
+                                           IF ( pow_value /= 1 ) THEN
+                                              buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) =&
+                                                   & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) +&
+                                                   & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                           ELSE
+                                              buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) =&
+                                                   & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) +&
+                                                   & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                           END IF
                                         ELSE
-                                           output_fields(out_num)%buffer(i1,j1,k1,sample) =&
-                                                & output_fields(out_num)%buffer(i1,j1,k1,sample) +&
-                                                & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = missvalue
                                         END IF
-                                     ELSE
-                                        output_fields(out_num)%buffer(i1,j1,k1,sample) = missvalue
                                      END IF
-                                  END IF
+                                  END DO
                                END DO
                             END DO
-                         END DO
+                            END ASSOCIATE
+                         ELSE
+!$OMP CRITICAL
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
+                                        IF ( mask(i-is+1+hi, j-js+1+hj, k) ) THEN
+                                           IF ( pow_value /= 1 ) THEN
+                                              buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) =&
+                                                   & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) +&
+                                                   & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                           ELSE
+                                              buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) =&
+                                                   & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) +&
+                                                   & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                           END IF
+                                        ELSE
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = missvalue
+                                        END IF
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
 !$OMP END CRITICAL
+                         END IF
                       ENDIF
 !$OMP CRITICAL
-                      DO j = js, je
-                         DO i = is, ie
-                            IF ( l_start(1)+hi <= i .AND. i <= l_end(1)+hi .AND. l_start(2)+hj <= j .AND. &
-                               & j <= l_end(2)+hj ) THEN
-                               output_fields(out_num)%num_elements(sample) = &
-                                    output_fields(out_num)%num_elements(sample) + l_end(3) - l_start(3) + 1
-                            END IF
-                         END DO
-                      END DO
+                      ! The number of points of the region in this post, as the loops over them would count
+                      output_fields(out_num)%num_elements(sample) = output_fields(out_num)%num_elements(sample) + &
+                           & MAX(0, MIN(ie, i_hi) - MAX(is, i_lo) + 1) * MAX(0, MIN(je, j_hi) - MAX(js, j_lo) + 1) &
+                           & * (l_end(3) - l_start(3) + 1)
 !$OMP END CRITICAL
                    ELSE IF ( reduced_k_range ) THEN
                       IF (numthreads>1 .AND. phys_window) then
@@ -2485,28 +2897,55 @@ END FUNCTION register_static_field
                             END DO
                          END DO
                       ELSE
-!$OMP CRITICAL
-                         DO k=ksr, ker
-                            k1 = k - ksr + 1
-                            DO j=js, je
-                               DO i=is, ie
-                                  IF ( mask(i-is+1+hi,j-js+1+hj,k) ) THEN
-                                     IF ( pow_value /= 1 ) THEN
-                                        output_fields(out_num)%buffer(i-hi,j-hj,k1,sample) =&
-                                             & output_fields(out_num)%buffer(i-hi,j-hj,k1,sample) +&
-                                             & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( mask(i-is+1+hi,j-js+1+hj,k) ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        END IF
                                      ELSE
-                                        output_fields(out_num)%buffer(i-hi,j-hj,k1,sample) =&
-                                             & output_fields(out_num)%buffer(i-hi,j-hj,k1,sample) +&
-                                             & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        buf(i-hi,j-hj,k-ksr+1,sample)= missvalue
                                      END IF
-                                  ELSE
-                                     output_fields(out_num)%buffer(i-hi,j-hj,k1,sample)= missvalue
-                                  END IF
+                                  END DO
                                END DO
                             END DO
-                         END DO
+                            END ASSOCIATE
+                         ELSE
+!$OMP CRITICAL
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( mask(i-is+1+hi,j-js+1+hj,k) ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        END IF
+                                     ELSE
+                                        buf(i-hi,j-hj,k-ksr+1,sample)= missvalue
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
 !$OMP END CRITICAL
+                         END IF
                       END IF
                    ELSE
                       IF ( debug_diag_manager ) THEN
@@ -2514,6 +2953,7 @@ END FUNCTION register_static_field
                          CALL check_out_of_bounds(out_num, diag_field_id, err_msg=err_msg_local)
                          IF ( err_msg_local /= '' ) THEN
                             IF ( fms_error_handler('diag_manager_mod::send_data_3d', err_msg_local, err_msg) ) THEN
+                               IF ( dev_post ) CALL device_release(field_out, oor_mask)
                                DEALLOCATE(field_out)
                                DEALLOCATE(oor_mask)
                                RETURN
@@ -2541,52 +2981,146 @@ END FUNCTION register_static_field
                             END DO
                          END DO
                       ELSE
-!$OMP CRITICAL
-                         DO k=ks, ke
-                            DO j=js, je
-                               DO i=is, ie
-                                  IF ( mask(i-is+1+hi,j-js+1+hj,k) ) THEN
-                                     IF ( pow_value /= 1 ) THEN
-                                        output_fields(out_num)%buffer(i-hi,j-hj,k,sample) =&
-                                             & output_fields(out_num)%buffer(i-hi,j-hj,k,sample) +&
-                                             & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k=ks, ke
+                               DO j=js, je
+                                  DO i=is, ie
+                                     IF ( mask(i-is+1+hi,j-js+1+hj,k) ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        END IF
                                      ELSE
-                                        output_fields(out_num)%buffer(i-hi,j-hj,k,sample) =&
-                                             & output_fields(out_num)%buffer(i-hi,j-hj,k,sample) +&
-                                             & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        buf(i-hi,j-hj,k,sample)= missvalue
                                      END IF
-                                  ELSE
-                                     output_fields(out_num)%buffer(i-hi,j-hj,k,sample)= missvalue
-                                  END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+                         ELSE
+!$OMP CRITICAL
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k=ks, ke
+                               DO j=js, je
+                                  DO i=is, ie
+                                     IF ( mask(i-is+1+hi,j-js+1+hj,k) ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        END IF
+                                     ELSE
+                                        buf(i-hi,j-hj,k,sample)= missvalue
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+!$OMP END CRITICAL
+                         END IF
+                      END IF
+                   END IF
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                   IF ( dev_post ) THEN
+                      IF ( need_compute .AND. .NOT.phys_window ) THEN
+                         ! Count this post if any value of the region counts (as ANY() would), in a loop that can run on
+                         ! the device, where the mask of a post from the device lives
+                         any_found = .FALSE.
+                         !$omp target teams loop collapse(3) reduction(.or.:any_found) &
+                         !$omp& map(tofrom: any_found)
+                         DO k = l_start(3), l_end(3)
+                            DO j = l_start(2)+hj, l_end(2)+hj
+                               DO i = l_start(1)+hi, l_end(1)+hi
+                                  IF ( mask(i,j,k) ) any_found = .TRUE.
                                END DO
                             END DO
                          END DO
-!$OMP END CRITICAL
+                         IF ( any_found ) output_fields(out_num)%count_0d(sample) =&
+                              & output_fields(out_num)%count_0d(sample) + weight1
+                      ELSE
+                         ! Count this post if any value counts (as ANY() would), in a loop that can run on the device
+                         any_found = .FALSE.
+                         !$omp target teams loop collapse(3) reduction(.or.:any_found) map(tofrom: any_found)
+                         DO k=ks, ke
+                            DO j=f3, f4
+                               DO i=f1, f2
+                                  IF ( mask(i,j,k) ) any_found = .TRUE.
+                               END DO
+                            END DO
+                         END DO
+                         IF ( any_found ) output_fields(out_num)%count_0d(sample) =&
+                              & output_fields(out_num)%count_0d(sample)+weight1
                       END IF
-                   END IF
-!$OMP CRITICAL
-                   IF ( need_compute .AND. .NOT.phys_window ) THEN
-                      IF ( ANY(mask(l_start(1)+hi:l_end(1)+hi,l_start(2)+hj:l_end(2)+hj,l_start(3):l_end(3))) ) &
-                           & output_fields(out_num)%count_0d(sample) =&
-                           & output_fields(out_num)%count_0d(sample) + weight1
                    ELSE
-                      IF ( ANY(mask(f1:f2,f3:f4,ks:ke)) ) output_fields(out_num)%count_0d(sample) =&
-                           & output_fields(out_num)%count_0d(sample)+weight1
-                   END IF
+!$OMP CRITICAL
+                      IF ( need_compute .AND. .NOT.phys_window ) THEN
+                         ! Count this post if any value of the region counts (as ANY() would), in a loop that can run on
+                         ! the device, where the mask of a post from the device lives
+                         any_found = .FALSE.
+                         DO k = l_start(3), l_end(3)
+                            DO j = l_start(2)+hj, l_end(2)+hj
+                               DO i = l_start(1)+hi, l_end(1)+hi
+                                  IF ( mask(i,j,k) ) any_found = .TRUE.
+                               END DO
+                            END DO
+                         END DO
+                         IF ( any_found ) output_fields(out_num)%count_0d(sample) =&
+                              & output_fields(out_num)%count_0d(sample) + weight1
+                      ELSE
+                         ! Count this post if any value counts (as ANY() would), in a loop that can run on the device
+                         any_found = .FALSE.
+                         DO k=ks, ke
+                            DO j=f3, f4
+                               DO i=f1, f2
+                                  IF ( mask(i,j,k) ) any_found = .TRUE.
+                               END DO
+                            END DO
+                         END DO
+                         IF ( any_found ) output_fields(out_num)%count_0d(sample) =&
+                              & output_fields(out_num)%count_0d(sample)+weight1
+                      END IF
 !$OMP END CRITICAL
+                   END IF
 
                 ELSE ! missing value NOT present
-                   IF (   (.NOT.ALL(mask(f1:f2,f3:f4,ks:ke)) .AND. mpp_pe() .EQ. mpp_root_pe()).AND.&
-                        &  .NOT.input_fields(diag_field_id)%issued_mask_ignore_warning ) THEN
-                      ! <ERROR STATUS="WARNING">
-                      !   Mask will be ignored since missing values were not specified for field <field_name>
-                      !   in module <module_name>
-                      ! </ERROR>
-                      CALL error_mesg('diag_manager_mod::send_data_3d',&
-                           & 'Mask will be ignored since missing values were not specified for field '//&
-                           & trim(input_fields(diag_field_id)%field_name)//' in module '//&
-                           & trim(input_fields(diag_field_id)%module_name), WARNING)
-                      input_fields(diag_field_id)%issued_mask_ignore_warning = .TRUE.
+                   ! The root PE warns once. The mask is only looked at if a warning could be issued, so that a post
+                   ! from the device needs the reduction only then.
+                   IF ( mpp_pe() .EQ. mpp_root_pe() ) THEN
+                      IF ( .NOT.input_fields(diag_field_id)%issued_mask_ignore_warning ) THEN
+                         mask_all = .TRUE.
+                         !$omp target teams loop collapse(3) reduction(.and.:mask_all) &
+                         !$omp& map(tofrom: mask_all) if(dev_post)
+                         DO k=ks, ke
+                            DO j=f3, f4
+                               DO i=f1, f2
+                                  IF ( .NOT.mask(i,j,k) ) mask_all = .FALSE.
+                               END DO
+                            END DO
+                         END DO
+                         IF ( .NOT.mask_all ) THEN
+                            ! <ERROR STATUS="WARNING">
+                            !   Mask will be ignored since missing values were not specified for field <field_name>
+                            !   in module <module_name>
+                            ! </ERROR>
+                            CALL error_mesg('diag_manager_mod::send_data_3d',&
+                                 & 'Mask will be ignored since missing values were not specified for field '//&
+                                 & trim(input_fields(diag_field_id)%field_name)//' in module '//&
+                                 & trim(input_fields(diag_field_id)%module_name), WARNING)
+                            input_fields(diag_field_id)%issued_mask_ignore_warning = .TRUE.
+                         END IF
+                      END IF
                    END IF
                    IF ( need_compute ) THEN
                       IF (numthreads>1 .AND. phys_window) then
@@ -2609,26 +3143,51 @@ END FUNCTION register_static_field
                             END DO
                          END DO
                       ELSE
-!$OMP CRITICAL
-                         DO j = js, je
-                            DO i = is, ie
-                               IF ( l_start(1)+hi <= i .AND. i <= l_end(1)+hi .AND. l_start(2)+hj <= j .AND. &
-                                  & j <= l_end(2)+hj ) THEN
-                                  i1 = i-l_start(1)-hi+1
-                                  j1 =  j-l_start(2)-hj+1
-                                  IF ( pow_value /= 1 ) THEN
-                                     output_fields(out_num)%buffer(i1,j1,:,sample)= &
-                                          & output_fields(out_num)%buffer(i1,j1,:,sample)+ &
-                                          & (field_out(i-is+1+hi,j-js+1+hj,l_start(3):l_end(3))*weight1)**(pow_value)
-                                  ELSE
-                                     output_fields(out_num)%buffer(i1,j1,:,sample)= &
-                                          & output_fields(out_num)%buffer(i1,j1,:,sample)+ &
-                                          & field_out(i-is+1+hi,j-js+1+hj,l_start(3):l_end(3))*weight1
-                                  END IF
-                               END IF
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = &
+                                                & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) + &
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = &
+                                                & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) + &
+                                                & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                        END IF
+                                     END IF
+                                  END DO
+                               END DO
                             END DO
-                         END DO
+                            END ASSOCIATE
+                         ELSE
+!$OMP CRITICAL
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = &
+                                                & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) + &
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = &
+                                                & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) + &
+                                                & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                        END IF
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
 !$OMP END CRITICAL
+                         END IF
                       END IF
 !$OMP CRITICAL
                       DO j = js, je
@@ -2656,19 +3215,47 @@ END FUNCTION register_static_field
                                  & field_out(f1:f2,f3:f4,ksr:ker)*weight1
                          END IF
                       ELSE
-!$OMP CRITICAL
-                         ksr= l_start(3)
-                         ker= l_end(3)
-                         IF ( pow_value /= 1 ) THEN
-                            output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,:,sample) =&
-                                 & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,:,sample) +&
-                                 & (field_out(f1:f2,f3:f4,ksr:ker)*weight1)**(pow_value)
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ksr= l_start(3)
+                            ker= l_end(3)
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( pow_value /= 1 ) THEN
+                                        buf(i-hi,j-hj,k-ksr+1,sample) = buf(i-hi,j-hj,k-ksr+1,sample) + &
+                                             & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                     ELSE
+                                        buf(i-hi,j-hj,k-ksr+1,sample) = buf(i-hi,j-hj,k-ksr+1,sample) + &
+                                             & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
                          ELSE
-                            output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,:,sample) =&
-                                 & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,:,sample) +&
-                                 & field_out(f1:f2,f3:f4,ksr:ker)*weight1
-                         END IF
+!$OMP CRITICAL
+                            ksr= l_start(3)
+                            ker= l_end(3)
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( pow_value /= 1 ) THEN
+                                        buf(i-hi,j-hj,k-ksr+1,sample) = buf(i-hi,j-hj,k-ksr+1,sample) + &
+                                             & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                     ELSE
+                                        buf(i-hi,j-hj,k-ksr+1,sample) = buf(i-hi,j-hj,k-ksr+1,sample) + &
+                                             & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
 !$OMP END CRITICAL
+                         END IF
                       END IF
                    ELSE
                       IF ( debug_diag_manager ) THEN
@@ -2676,6 +3263,7 @@ END FUNCTION register_static_field
                          CALL check_out_of_bounds(out_num, diag_field_id, err_msg=err_msg_local)
                          IF ( err_msg_local /= '') THEN
                             IF ( fms_error_handler('diag_manager_mod::send_data_3d', err_msg_local, err_msg) ) THEN
+                               IF ( dev_post ) CALL device_release(field_out, oor_mask)
                                DEALLOCATE(field_out)
                                DEALLOCATE(oor_mask)
                                RETURN
@@ -2693,17 +3281,43 @@ END FUNCTION register_static_field
                                  & field_out(f1:f2,f3:f4,ks:ke)*weight1
                          END IF
                       ELSE
-!$OMP CRITICAL
-                         IF ( pow_value /= 1 ) THEN
-                            output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) =&
-                                 & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) +&
-                                 & (field_out(f1:f2,f3:f4,ks:ke)*weight1)**(pow_value)
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k=ks, ke
+                               DO j=js, je
+                                  DO i=is, ie
+                                     IF ( pow_value /= 1 ) THEN
+                                        buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) +&
+                                             & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                     ELSE
+                                        buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) +&
+                                             & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
                          ELSE
-                            output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) =&
-                                 & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) +&
-                                 & field_out(f1:f2,f3:f4,ks:ke)*weight1
-                         END IF
+!$OMP CRITICAL
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k=ks, ke
+                               DO j=js, je
+                                  DO i=is, ie
+                                     IF ( pow_value /= 1 ) THEN
+                                        buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) +&
+                                             & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                     ELSE
+                                        buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) +&
+                                             & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
 !$OMP END CRITICAL
+                         END IF
                       END IF
                    END IF
 !$OMP CRITICAL
@@ -2741,58 +3355,104 @@ END FUNCTION register_static_field
                             END DO
                          END DO
                       ELSE
-!$OMP CRITICAL
-                         DO k = l_start(3), l_end(3)
-                            k1 = k - l_start(3) + 1
-                            DO j = js, je
-                               DO i = is, ie
-                                  IF ( l_start(1)+hi <= i .AND. i <= l_end(1)+hi .AND. l_start(2)+hj <= j .AND. &
-                                     & j <= l_end(2)+hj) THEN
-                                     i1 = i-l_start(1)-hi+1
-                                     j1=  j-l_start(2)-hj+1
-                                     IF ( field_out(i-is+1+hi,j-js+1+hj,k) /= missvalue ) THEN
-                                        IF ( pow_value /= 1 ) THEN
-                                           output_fields(out_num)%buffer(i1,j1,k1,sample) =&
-                                                & output_fields(out_num)%buffer(i1,j1,k1,sample) +&
-                                                & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
+                                        IF ( field_out(i-is+1+hi,j-js+1+hj,k) /= missvalue ) THEN
+                                           IF ( pow_value /= 1 ) THEN
+                                              buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) =&
+                                                   & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) +&
+                                                   & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                           ELSE
+                                              buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) =&
+                                                   & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) +&
+                                                   & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                           END IF
                                         ELSE
-                                           output_fields(out_num)%buffer(i1,j1,k1,sample) =&
-                                                & output_fields(out_num)%buffer(i1,j1,k1,sample) +&
-                                                & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = missvalue
                                         END IF
-                                     ELSE
-                                        output_fields(out_num)%buffer(i1,j1,k1,sample) = missvalue
                                      END IF
-                                  END IF
+                                  END DO
                                END DO
                             END DO
-                         END DO
-!$OMP END CRITICAL
-                      END IF
+                            END ASSOCIATE
+                         ELSE
 !$OMP CRITICAL
-                      DO j = js, je
-                         DO i = is, ie
-                            IF ( l_start(1)+hi <= i .AND. i <= l_end(1)+hi .AND. l_start(2)+hj <= j .AND. &
-                               & j <= l_end(2)+hj) THEN
-                               output_fields(out_num)%num_elements(sample) =&
-                                    & output_fields(out_num)%num_elements(sample) + l_end(3) - l_start(3) + 1
-                            END IF
-                         END DO
-                      END DO
-                      IF ( .NOT.phys_window ) THEN
-                         outer0: DO k = l_start(3), l_end(3)
-                            DO j=l_start(2)+hj, l_end(2)+hj
-                               DO i=l_start(1)+hi, l_end(1)+hi
-                                  IF ( field_out(i,j,k) /= missvalue ) THEN
-                                     output_fields(out_num)%count_0d(sample) = output_fields(out_num)%count_0d(sample)&
-                                                                             & + weight1
-                                     EXIT outer0
-                                  END IF
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
+                                        IF ( field_out(i-is+1+hi,j-js+1+hj,k) /= missvalue ) THEN
+                                           IF ( pow_value /= 1 ) THEN
+                                              buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) =&
+                                                   & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) +&
+                                                   & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                           ELSE
+                                              buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) =&
+                                                   & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) +&
+                                                   & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                           END IF
+                                        ELSE
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = missvalue
+                                        END IF
+                                     END IF
+                                  END DO
                                END DO
                             END DO
-                         END DO outer0
-                      END IF
+                            END ASSOCIATE
 !$OMP END CRITICAL
+                         END IF
+                      END IF
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                      IF ( dev_post ) THEN
+                         ! The number of points of the region in this post, as the loops over them would count
+                         output_fields(out_num)%num_elements(sample) = output_fields(out_num)%num_elements(sample) + &
+                              & MAX(0, MIN(ie, i_hi) - MAX(is, i_lo) + 1) * MAX(0, MIN(je, j_hi) - MAX(js, j_lo) + 1) &
+                              & * (l_end(3) - l_start(3) + 1)
+                         IF ( .NOT.phys_window ) THEN
+                            ! Count this post if any value counts (as the early exit did), in a loop that can run on the
+                            ! device
+                            any_found = .FALSE.
+                            !$omp target teams loop collapse(3) reduction(.or.:any_found) &
+                            !$omp& map(tofrom: any_found)
+                            DO k = ksr, ker
+                               DO j = l_start(2)+hj, l_end(2)+hj
+                                  DO i = l_start(1)+hi, l_end(1)+hi
+                                     IF ( field_out(i,j,k) /= missvalue ) any_found = .TRUE.
+                                  END DO
+                               END DO
+                            END DO
+                            IF ( any_found ) output_fields(out_num)%count_0d(sample) = &
+                                 & output_fields(out_num)%count_0d(sample) + weight1
+                         END IF
+                      ELSE
+!$OMP CRITICAL
+                         ! The number of points of the region in this post, as the loops over them would count
+                         output_fields(out_num)%num_elements(sample) = output_fields(out_num)%num_elements(sample) + &
+                              & MAX(0, MIN(ie, i_hi) - MAX(is, i_lo) + 1) * MAX(0, MIN(je, j_hi) - MAX(js, j_lo) + 1) &
+                              & * (l_end(3) - l_start(3) + 1)
+                         IF ( .NOT.phys_window ) THEN
+                            ! Count this post if any value counts (as the early exit did), in a loop that can run on the
+                            ! device
+                            any_found = .FALSE.
+                            DO k = ksr, ker
+                               DO j = l_start(2)+hj, l_end(2)+hj
+                                  DO i = l_start(1)+hi, l_end(1)+hi
+                                     IF ( field_out(i,j,k) /= missvalue ) any_found = .TRUE.
+                                  END DO
+                               END DO
+                            END DO
+                            IF ( any_found ) output_fields(out_num)%count_0d(sample) = &
+                                 & output_fields(out_num)%count_0d(sample) + weight1
+                         END IF
+!$OMP END CRITICAL
+                      END IF
                    ELSE IF ( reduced_k_range ) THEN
                       if( numthreads>1 .AND. phys_window ) then
                          ksr= l_start(3)
@@ -2818,51 +3478,98 @@ END FUNCTION register_static_field
                             END DO
                          END DO
                       else
-!$OMP CRITICAL
-                         ksr= l_start(3)
-                         ker= l_end(3)
-                         DO k = ksr, ker
-                            k1 = k - ksr + 1
-                            DO j=js, je
-                               DO i=is, ie
-                                  IF ( field_out(i-is+1+hi,j-js+1+hj,k) /= missvalue ) THEN
-                                     IF ( pow_value /= 1 ) THEN
-                                        output_fields(out_num)%buffer(i-hi,j-hj,k1,sample) =&
-                                             & output_fields(out_num)%buffer(i-hi,j-hj,k1,sample) +&
-                                             & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ksr= l_start(3)
+                            ker= l_end(3)
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( field_out(i-is+1+hi,j-js+1+hj,k) /= missvalue ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        END IF
                                      ELSE
-                                        output_fields(out_num)%buffer(i-hi,j-hj,k1,sample) =&
-                                             & output_fields(out_num)%buffer(i-hi,j-hj,k1,sample) +&
-                                             & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        buf(i-hi,j-hj,k-ksr+1,sample) = missvalue
                                      END IF
-                                  ELSE
-                                     output_fields(out_num)%buffer(i-hi,j-hj,k1,sample) = missvalue
-                                  END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+                         ELSE
+!$OMP CRITICAL
+                            ksr= l_start(3)
+                            ker= l_end(3)
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( field_out(i-is+1+hi,j-js+1+hj,k) /= missvalue ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k-ksr+1,sample) =&
+                                                & buf(i-hi,j-hj,k-ksr+1,sample) +&
+                                                & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        END IF
+                                     ELSE
+                                        buf(i-hi,j-hj,k-ksr+1,sample) = missvalue
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+!$OMP END CRITICAL
+                         END IF
+                      END IF
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                      IF ( dev_post ) THEN
+                         ! Count this post if any value counts (as the early exit did), in a loop that can run on the
+                         ! device
+                         any_found = .FALSE.
+                         !$omp target teams loop collapse(3) reduction(.or.:any_found) map(tofrom: any_found)
+                         DO k = ksr, ker
+                            DO j = f3, f4
+                               DO i = f1, f2
+                                  IF ( field_out(i,j,k) /= missvalue ) any_found = .TRUE.
                                END DO
                             END DO
                          END DO
-!$OMP END CRITICAL
-                      END IF
+                         IF ( any_found ) output_fields(out_num)%count_0d(sample) = &
+                              & output_fields(out_num)%count_0d(sample) + weight1
+                      ELSE
 !$OMP CRITICAL
-                      outer3: DO k = ksr, ker
-                         k1=k-ksr+1
-                         DO j=f3, f4
-                            DO i=f1, f2
-                               IF ( field_out(i,j,k) /= missvalue ) THEN
-                                  output_fields(out_num)%count_0d(sample) = output_fields(out_num)%count_0d(sample) &
-                                                                          & + weight1
-                                  EXIT outer3
-                               END IF
+                         ! Count this post if any value counts (as the early exit did), in a loop that can run on the
+                         ! device
+                         any_found = .FALSE.
+                         DO k = ksr, ker
+                            DO j = f3, f4
+                               DO i = f1, f2
+                                  IF ( field_out(i,j,k) /= missvalue ) any_found = .TRUE.
+                               END DO
                             END DO
                          END DO
-                      END DO outer3
+                         IF ( any_found ) output_fields(out_num)%count_0d(sample) = &
+                              & output_fields(out_num)%count_0d(sample) + weight1
 !$OMP END CRITICAL
+                      END IF
                    ELSE
                       IF ( debug_diag_manager ) THEN
                          CALL update_bounds(out_num, is-hi, ie-hi, js-hj, je-hj, ks, ke)
                          CALL check_out_of_bounds(out_num, diag_field_id, err_msg=err_msg_local)
                          IF ( err_msg_local /= '' ) THEN
                             IF ( fms_error_handler('diag_manager_mod::send_data_3d', err_msg_local, err_msg) ) THEN
+                               IF ( dev_post ) CALL device_release(field_out, oor_mask)
                                DEALLOCATE(field_out)
                                DEALLOCATE(oor_mask)
                                RETURN
@@ -2890,41 +3597,85 @@ END FUNCTION register_static_field
                             END DO
                          END DO
                       ELSE
-!$OMP CRITICAL
-                         DO k=ks, ke
-                            DO j=js, je
-                               DO i=is, ie
-                                  IF ( field_out(i-is+1+hi,j-js+1+hj,k) /= missvalue )  THEN
-                                     IF ( pow_value /= 1 ) THEN
-                                        output_fields(out_num)%buffer(i-hi,j-hj,k,sample) =&
-                                             & output_fields(out_num)%buffer(i-hi,j-hj,k,sample) +&
-                                             & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k=ks, ke
+                               DO j=js, je
+                                  DO i=is, ie
+                                     IF ( field_out(i-is+1+hi,j-js+1+hj,k) /= missvalue )  THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        END IF
                                      ELSE
-                                        output_fields(out_num)%buffer(i-hi,j-hj,k,sample) =&
-                                             & output_fields(out_num)%buffer(i-hi,j-hj,k,sample) +&
-                                             & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        buf(i-hi,j-hj,k,sample) = missvalue
                                      END IF
-                                  ELSE
-                                     output_fields(out_num)%buffer(i-hi,j-hj,k,sample) = missvalue
-                                  END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+                         ELSE
+!$OMP CRITICAL
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k=ks, ke
+                               DO j=js, je
+                                  DO i=is, ie
+                                     IF ( field_out(i-is+1+hi,j-js+1+hj,k) /= missvalue )  THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k) * weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-hi,j-hj,k,sample) =&
+                                                & buf(i-hi,j-hj,k,sample) +&
+                                                & field_out(i-is+1+hi,j-js+1+hj,k) * weight1
+                                        END IF
+                                     ELSE
+                                        buf(i-hi,j-hj,k,sample) = missvalue
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
+!$OMP END CRITICAL
+                         END IF
+                      END IF
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                      IF ( dev_post ) THEN
+                         ! Count this post if any value counts (as ANY() would), in a loop that can run on the device
+                         any_found = .FALSE.
+                         !$omp target teams loop collapse(3) reduction(.or.:any_found) map(tofrom: any_found)
+                         DO k=ks, ke
+                            DO j=f3, f4
+                               DO i=f1, f2
+                                  IF ( field_out(i,j,k) /= missvalue ) any_found = .TRUE.
                                END DO
                             END DO
                          END DO
-!$OMP END CRITICAL
-                      END IF
+                         IF ( any_found ) output_fields(out_num)%count_0d(sample) =&
+                              & output_fields(out_num)%count_0d(sample)+weight1
+                      ELSE
 !$OMP CRITICAL
-                      outer1: DO k=ks, ke
-                         DO j=f3, f4
-                            DO i=f1, f2
-                               IF ( field_out(i,j,k) /= missvalue ) THEN
-                                  output_fields(out_num)%count_0d(sample) = output_fields(out_num)%count_0d(sample) &
-                                                                          & + weight1
-                                  EXIT outer1
-                               END IF
+                         ! Count this post if any value counts (as ANY() would), in a loop that can run on the device
+                         any_found = .FALSE.
+                         DO k=ks, ke
+                            DO j=f3, f4
+                               DO i=f1, f2
+                                  IF ( field_out(i,j,k) /= missvalue ) any_found = .TRUE.
+                               END DO
                             END DO
                          END DO
-                      END DO outer1
+                         IF ( any_found ) output_fields(out_num)%count_0d(sample) =&
+                              & output_fields(out_num)%count_0d(sample)+weight1
 !$OMP END CRITICAL
+                      END IF
                    END IF
                 ELSE ! no missing value defined, No mask
                    IF ( need_compute ) THEN
@@ -2948,38 +3699,58 @@ END FUNCTION register_static_field
                             END DO
                          END DO
                       ELSE
-!$OMP CRITICAL
-                         DO j = js, je
-                            DO i = is, ie
-                               IF ( l_start(1)+hi <= i .AND. i <= l_end(1)+hi .AND. l_start(2)+hj <= j .AND. &
-                                  & j <= l_end(2)+hj ) THEN
-                                  i1 = i-l_start(1)-hi+1
-                                  j1=  j-l_start(2)-hj+1
-                                  IF ( pow_value /= 1 ) THEN
-                                     output_fields(out_num)%buffer(i1,j1,:,sample)= &
-                                          & output_fields(out_num)%buffer(i1,j1,:,sample) +&
-                                          & (field_out(i-is+1+hi,j-js+1+hj,l_start(3):l_end(3))*weight1)**(pow_value)
-                                  ELSE
-                                     output_fields(out_num)%buffer(i1,j1,:,sample)= &
-                                          & output_fields(out_num)%buffer(i1,j1,:,sample) +&
-                                          & field_out(i-is+1+hi,j-js+1+hj,l_start(3):l_end(3))*weight1
-                                  END IF
-                               END IF
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = &
+                                                & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) + &
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = &
+                                                & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) + &
+                                                & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                        END IF
+                                     END IF
+                                  END DO
+                               END DO
                             END DO
-                         END DO
+                            END ASSOCIATE
+                         ELSE
+!$OMP CRITICAL
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
+                                        IF ( pow_value /= 1 ) THEN
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = &
+                                                & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) + &
+                                                & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                        ELSE
+                                           buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = &
+                                                & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) + &
+                                                & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                        END IF
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
 !$OMP END CRITICAL
+                         END IF
                       END IF
 
 !$OMP CRITICAL
-                      DO j = js, je
-                         DO i = is, ie
-                            IF ( l_start(1)+hi <= i .AND. i <= l_end(1)+hi .AND. l_start(2)+hj <= j .AND. &
-                               & j <= l_end(2)+hj ) THEN
-                               output_fields(out_num)%num_elements(sample) =&
-                                    & output_fields(out_num)%num_elements(sample)+l_end(3)-l_start(3)+1
-                            END IF
-                         END DO
-                      END DO
+                      ! The number of points of the region in this post, as the loops over them would count
+                      output_fields(out_num)%num_elements(sample) = output_fields(out_num)%num_elements(sample) + &
+                           & MAX(0, MIN(ie, i_hi) - MAX(is, i_lo) + 1) * MAX(0, MIN(je, j_hi) - MAX(js, j_lo) + 1) &
+                           & * (l_end(3) - l_start(3) + 1)
 !$OMP END CRITICAL
                       ! Accumulate time average
                    ELSE IF ( reduced_k_range ) THEN
@@ -2996,17 +3767,43 @@ END FUNCTION register_static_field
                                  & field_out(f1:f2,f3:f4,ksr:ker)*weight1
                          END IF
                       ELSE
-!$OMP CRITICAL
-                         IF ( pow_value /= 1 ) THEN
-                            output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,:,sample) =&
-                                 & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,:,sample) + &
-                                 & (field_out(f1:f2,f3:f4,ksr:ker)*weight1)**(pow_value)
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( pow_value /= 1 ) THEN
+                                        buf(i-hi,j-hj,k-ksr+1,sample) = buf(i-hi,j-hj,k-ksr+1,sample) + &
+                                             & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                     ELSE
+                                        buf(i-hi,j-hj,k-ksr+1,sample) = buf(i-hi,j-hj,k-ksr+1,sample) + &
+                                             & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
                          ELSE
-                            output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,:,sample) =&
-                                 & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,:,sample) + &
-                                 & field_out(f1:f2,f3:f4,ksr:ker)*weight1
-                         END IF
+!$OMP CRITICAL
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k = ksr, ker
+                               DO j = js, je
+                                  DO i = is, ie
+                                     IF ( pow_value /= 1 ) THEN
+                                        buf(i-hi,j-hj,k-ksr+1,sample) = buf(i-hi,j-hj,k-ksr+1,sample) + &
+                                             & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                     ELSE
+                                        buf(i-hi,j-hj,k-ksr+1,sample) = buf(i-hi,j-hj,k-ksr+1,sample) + &
+                                             & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
 !$OMP END CRITICAL
+                         END IF
                       END IF
                    ELSE
                       IF ( debug_diag_manager ) THEN
@@ -3014,6 +3811,7 @@ END FUNCTION register_static_field
                          CALL check_out_of_bounds(out_num, diag_field_id, err_msg=err_msg_local)
                          IF ( err_msg_local /= '' ) THEN
                             IF ( fms_error_handler('diag_manager_mod::send_data_3d', err_msg_local, err_msg) ) THEN
+                               IF ( dev_post ) CALL device_release(field_out, oor_mask)
                                DEALLOCATE(field_out)
                                DEALLOCATE(oor_mask)
                                RETURN
@@ -3031,17 +3829,43 @@ END FUNCTION register_static_field
                                  & field_out(f1:f2,f3:f4,ks:ke)*weight1
                          END IF
                       ELSE
-!$OMP CRITICAL
-                         IF ( pow_value /= 1 ) THEN
-                            output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) =&
-                                 & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) +&
-                                 & (field_out(f1:f2,f3:f4,ks:ke)*weight1)**(pow_value)
+! Device posts (one host thread) need no critical, in which nvfortran 26.9 compiles a target loop sequentially
+                         IF ( dev_post ) THEN
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            !$omp target teams loop collapse(3)
+                            DO k=ks, ke
+                               DO j=js, je
+                                  DO i=is, ie
+                                     IF ( pow_value /= 1 ) THEN
+                                        buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) +&
+                                             & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                     ELSE
+                                        buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) +&
+                                             & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
                          ELSE
-                            output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) =&
-                                 & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) +&
-                                 & field_out(f1:f2,f3:f4,ks:ke)*weight1
-                         END IF
+!$OMP CRITICAL
+                            ASSOCIATE (buf => output_fields(out_num)%buffer)
+                            DO k=ks, ke
+                               DO j=js, je
+                                  DO i=is, ie
+                                     IF ( pow_value /= 1 ) THEN
+                                        buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) +&
+                                             & (field_out(i-is+1+hi,j-js+1+hj,k)*weight1)**(pow_value)
+                                     ELSE
+                                        buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) +&
+                                             & field_out(i-is+1+hi,j-js+1+hj,k)*weight1
+                                     END IF
+                                  END DO
+                               END DO
+                            END DO
+                            END ASSOCIATE
 !$OMP END CRITICAL
+                         END IF
                       END IF
                    END IF
 !$OMP CRITICAL
@@ -3063,325 +3887,454 @@ END FUNCTION register_static_field
        ELSE IF ( time_max ) THEN
           IF ( PRESENT(mask) ) THEN
              IF ( need_compute ) THEN
-                DO k = l_start(3), l_end(3)
-                   k1 = k - l_start(3) + 1
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k = ksr, ker
                    DO j = js, je
                       DO i = is, ie
-                         IF ( l_start(1)+hi <= i .AND. i <= l_end(1)+hi .AND. l_start(2)+hj <= j .AND. &
-                            & j <= l_end(2)+hj ) THEN
-                            i1 = i-l_start(1)-hi+1
-                            j1=  j-l_start(2)-hj+1
+                         IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
                             IF ( mask(i-is+1+hi,j-js+1+hj,k) .AND. field_out(i-is+1+hi,j-js+1+hj,k)>&
-                               & output_fields(out_num)%buffer(i1,j1,k1,sample) ) THEN
-                               output_fields(out_num)%buffer(i1,j1,k1,sample) = field_out(i-is+1+hi,j-js+1+hj,k)
+                               & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) ) THEN
+                               buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = field_out(i-is+1+hi,j-js+1+hj,k)
                             END IF
                          END IF
                       END DO
                    END DO
                 END DO
+                END ASSOCIATE
                 ! Maximum time value with masking
              ELSE IF ( reduced_k_range ) THEN
                 ksr = l_start(3)
                 ker = l_end(3)
-                WHERE ( mask(f1:f2,f3:f4,ksr:ker) .AND. field_out(f1:f2,f3:f4,ksr:ker) >&
-                      & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,:,sample) )&
-                     & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,:,sample) = field_out(f1:f2,f3:f4,ksr:ker)
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k = ksr, ker
+                   DO j = js, je
+                      DO i = is, ie
+                         IF ( mask(i-is+1+hi,j-js+1+hj,k) .AND. &
+                              & field_out(i-is+1+hi,j-js+1+hj,k) > buf(i-hi,j-hj,k-ksr+1,sample) ) &
+                              & buf(i-hi,j-hj,k-ksr+1,sample) = field_out(i-is+1+hi,j-js+1+hj,k)
+                      END DO
+                   END DO
+                END DO
+                END ASSOCIATE
              ELSE
                 IF ( debug_diag_manager ) THEN
                    CALL update_bounds(out_num, is-hi, ie-hi, js-hj, je-hj, ks, ke)
                    CALL check_out_of_bounds(out_num, diag_field_id, err_msg=err_msg_local)
                    IF ( err_msg_local /= '' ) THEN
                       IF ( fms_error_handler('diag_manager_mod::send_data_3d', err_msg_local, err_msg) ) THEN
+                         IF ( dev_post ) CALL device_release(field_out, oor_mask)
                          DEALLOCATE(field_out)
                          DEALLOCATE(oor_mask)
                          RETURN
                       END IF
                    END IF
                 END IF
-                WHERE ( mask(f1:f2,f3:f4,ks:ke) .AND. field_out(f1:f2,f3:f4,ks:ke)>&
-                      & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) )&
-                   & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) = field_out(f1:f2,f3:f4,ks:ke)
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k = ks, ke
+                   DO j = js, je
+                      DO i = is, ie
+                         IF ( mask(i-is+1+hi,j-js+1+hj,k) .AND. field_out(i-is+1+hi,j-js+1+hj,k) >&
+                            & buf(i-hi,j-hj,k,sample) ) &
+                            & buf(i-hi,j-hj,k,sample) = field_out(i-is+1+hi,j-js+1+hj,k)
+                      END DO
+                   END DO
+                END DO
+                END ASSOCIATE
              END IF
           ELSE
              IF ( need_compute ) THEN
-                DO k = l_start(3), l_end(3)
-                   k1 = k - l_start(3) + 1
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k = ksr, ker
                    DO j = js, je
                       DO i = is, ie
-                         IF(l_start(1)+hi <= i .AND. i <= l_end(1)+hi .AND. l_start(2)+hj <= j .AND. &
-                          & j <= l_end(2)+hj ) THEN
-                            i1 = i-l_start(1)-hi+1
-                            j1 =  j-l_start(2)-hj+1
-                            IF ( field_out(i-is+1+hi,j-js+1+hj,k)>output_fields(out_num)%buffer(i1,j1,k1,sample) ) THEN
-                               output_fields(out_num)%buffer(i1,j1,k1,sample) = field_out(i-is+1+hi,j-js+1+hj,k)
+                         IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
+                            IF ( field_out(i-is+1+hi,j-js+1+hj,k)>buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) ) THEN
+                               buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = field_out(i-is+1+hi,j-js+1+hj,k)
                             END IF
                          END IF
                       END DO
                    END DO
                 END DO
+                END ASSOCIATE
                 ! Maximum time value
              ELSE IF ( reduced_k_range ) THEN
                 ksr = l_start(3)
                 ker = l_end(3)
-                WHERE ( field_out(f1:f2,f3:f4,ksr:ker) >&
-                      & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,:,sample) ) &
-                   & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,:,sample) = field_out(f1:f2,f3:f4,ksr:ker)
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k = ksr, ker
+                   DO j = js, je
+                      DO i = is, ie
+                         IF ( field_out(i-is+1+hi,j-js+1+hj,k) > buf(i-hi,j-hj,k-ksr+1,sample) ) &
+                              & buf(i-hi,j-hj,k-ksr+1,sample) = field_out(i-is+1+hi,j-js+1+hj,k)
+                      END DO
+                   END DO
+                END DO
+                END ASSOCIATE
              ELSE
                 IF ( debug_diag_manager ) THEN
                    CALL update_bounds(out_num, is-hi, ie-hi, js-hj, je-hj, ks, ke)
                    CALL check_out_of_bounds(out_num, diag_field_id, err_msg=err_msg_local)
                    IF ( err_msg_local /= '' ) THEN
                       IF ( fms_error_handler('diag_manager_mod::send_data_3d', err_msg_local, err_msg) ) THEN
+                         IF ( dev_post ) CALL device_release(field_out, oor_mask)
                          DEALLOCATE(field_out)
                          DEALLOCATE(oor_mask)
                          RETURN
                       END IF
                    END IF
                 END IF
-                WHERE ( field_out(f1:f2,f3:f4,ks:ke) >&
-                      & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) ) &
-                   & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) = field_out(f1:f2,f3:f4,ks:ke)
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k = ks, ke
+                   DO j = js, je
+                      DO i = is, ie
+                         IF ( field_out(i-is+1+hi,j-js+1+hj,k) >&
+                            & buf(i-hi,j-hj,k,sample) ) &
+                            & buf(i-hi,j-hj,k,sample) = field_out(i-is+1+hi,j-js+1+hj,k)
+                      END DO
+                   END DO
+                END DO
+                END ASSOCIATE
              END IF
           END IF
           output_fields(out_num)%count_0d(sample) = 1
        ELSE IF ( time_min ) THEN
           IF ( PRESENT(mask) ) THEN
              IF ( need_compute ) THEN
-                DO k = l_start(3), l_end(3)
-                   k1 = k - l_start(3) + 1
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k = ksr, ker
                    DO j = js, je
                       DO i = is, ie
-                         IF ( l_start(1)+hi <= i .AND. i <= l_end(1)+hi .AND. l_start(2)+hj <= j .AND. &
-                            & j <= l_end(2)+hj ) THEN
-                            i1 = i-l_start(1)-hi+1
-                            j1 =  j-l_start(2)-hj+1
+                         IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
                             IF ( mask(i-is+1+hi,j-js+1+hj,k) .AND. field_out(i-is+1+hi,j-js+1+hj,k) <&
-                               & output_fields(out_num)%buffer(i1,j1,k1,sample) ) THEN
-                               output_fields(out_num)%buffer(i1,j1,k1,sample) = field_out(i-is+1+hi,j-js+1+hj,k)
+                               & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) ) THEN
+                               buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = field_out(i-is+1+hi,j-js+1+hj,k)
                             END IF
                          END IF
                       END DO
                    END DO
                 END DO
+                END ASSOCIATE
                 ! Minimum time value with masking
              ELSE IF ( reduced_k_range ) THEN
                 ksr= l_start(3)
                 ker= l_end(3)
-                WHERE ( mask(f1:f2,f3:f4,ksr:ker) .AND. field_out(f1:f2,f3:f4,ksr:ker) <&
-                      & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,:,sample) ) &
-                   & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,:,sample) = field_out(f1:f2,f3:f4,ksr:ker)
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k = ksr, ker
+                   DO j = js, je
+                      DO i = is, ie
+                         IF ( mask(i-is+1+hi,j-js+1+hj,k) .AND. &
+                              & field_out(i-is+1+hi,j-js+1+hj,k) < buf(i-hi,j-hj,k-ksr+1,sample) ) &
+                              & buf(i-hi,j-hj,k-ksr+1,sample) = field_out(i-is+1+hi,j-js+1+hj,k)
+                      END DO
+                   END DO
+                END DO
+                END ASSOCIATE
              ELSE
                 IF ( debug_diag_manager ) THEN
                    CALL update_bounds(out_num, is-hi, ie-hi, js-hj, je-hj, ks, ke)
                    CALL check_out_of_bounds(out_num, diag_field_id, err_msg=err_msg_local)
                    IF ( err_msg_local /= '' ) THEN
                       IF ( fms_error_handler('diag_manager_mod::send_data_3d', err_msg_local, err_msg) ) THEN
+                         IF ( dev_post ) CALL device_release(field_out, oor_mask)
                          DEALLOCATE(field_out)
                          DEALLOCATE(oor_mask)
                          RETURN
                       END IF
                    END IF
                 END IF
-                WHERE ( mask(f1:f2,f3:f4,ks:ke) .AND. field_out(f1:f2,f3:f4,ks:ke) <&
-                      & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) ) &
-                   & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) = field_out(f1:f2,f3:f4,ks:ke)
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k = ks, ke
+                   DO j = js, je
+                      DO i = is, ie
+                         IF ( mask(i-is+1+hi,j-js+1+hj,k) .AND. field_out(i-is+1+hi,j-js+1+hj,k) <&
+                            & buf(i-hi,j-hj,k,sample) ) &
+                            & buf(i-hi,j-hj,k,sample) = field_out(i-is+1+hi,j-js+1+hj,k)
+                      END DO
+                   END DO
+                END DO
+                END ASSOCIATE
              END IF
           ELSE
              IF ( need_compute ) THEN
-                DO k = l_start(3), l_end(3)
-                   k1 = k - l_start(3) + 1
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k = ksr, ker
                    DO j = js, je
                       DO i = is, ie
-                         IF ( l_start(1)+hi <=i.AND.i<=l_end(1)+hi.AND.l_start(2)+hj<=j.AND.j<=l_end(2)+hj) THEN
-                            i1 = i-l_start(1)-hi+1
-                            j1=  j-l_start(2)-hj+1
+                         IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
                             IF ( field_out(i-is+1+hi,j-js+1+hj,k) <&
-                               & output_fields(out_num)%buffer(i1,j1,k1,sample) ) THEN
-                               output_fields(out_num)%buffer(i1,j1,k1,sample) = field_out(i-is+1+hi,j-js+1+hj,k)
+                               & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) ) THEN
+                               buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = field_out(i-is+1+hi,j-js+1+hj,k)
                             END IF
                          END IF
                       END DO
                    END DO
                 END DO
+                END ASSOCIATE
                 ! Minimum time value
              ELSE IF ( reduced_k_range ) THEN
                 ksr= l_start(3)
                 ker= l_end(3)
-                WHERE ( field_out(f1:f2,f3:f4,ksr:ker) <&
-                      & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,:,sample) ) &
-                   & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,:,sample) = field_out(f1:f2,f3:f4,ksr:ker)
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k = ksr, ker
+                   DO j = js, je
+                      DO i = is, ie
+                         IF ( field_out(i-is+1+hi,j-js+1+hj,k) < buf(i-hi,j-hj,k-ksr+1,sample) ) &
+                              & buf(i-hi,j-hj,k-ksr+1,sample) = field_out(i-is+1+hi,j-js+1+hj,k)
+                      END DO
+                   END DO
+                END DO
+                END ASSOCIATE
              ELSE
                 IF ( debug_diag_manager ) THEN
                    CALL update_bounds(out_num, is-hi, ie-hi, js-hj, je-hj, ks, ke)
                    CALL check_out_of_bounds(out_num, diag_field_id, err_msg=err_msg_local)
                    IF ( err_msg_local /= '' ) THEN
                       IF ( fms_error_handler('diag_manager_mod::send_data_3d', err_msg_local, err_msg) ) THEN
+                         IF ( dev_post ) CALL device_release(field_out, oor_mask)
                          DEALLOCATE(field_out)
                          DEALLOCATE(oor_mask)
                          RETURN
                       END IF
                    END IF
                 END IF
-                WHERE ( field_out(f1:f2,f3:f4,ks:ke) <&
-                      & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) )&
-                   & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) = field_out(f1:f2,f3:f4,ks:ke)
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k = ks, ke
+                   DO j = js, je
+                      DO i = is, ie
+                         IF ( field_out(i-is+1+hi,j-js+1+hj,k) <&
+                            & buf(i-hi,j-hj,k,sample) ) &
+                            & buf(i-hi,j-hj,k,sample) = field_out(i-is+1+hi,j-js+1+hj,k)
+                      END DO
+                   END DO
+                END DO
+                END ASSOCIATE
              END IF
           END IF
           output_fields(out_num)%count_0d(sample) = 1
        ELSE IF ( time_sum ) THEN
           IF ( PRESENT(mask) ) THEN
              IF ( need_compute ) THEN
-                DO k = l_start(3), l_end(3)
-                   k1 = k - l_start(3) + 1
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k = ksr, ker
                    DO j = js, je
                       DO i = is, ie
-                         IF ( l_start(1)+hi <= i .AND. i <= l_end(1)+hi .AND. l_start(2)+hj <= j .AND. &
-                            & j <= l_end(2)+hj ) THEN
-                            i1 = i-l_start(1)-hi+1
-                            j1 =  j-l_start(2)-hj+1
+                         IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
                             IF ( mask(i-is+1+hi,j-js+1+hj,k) ) THEN
-                               output_fields(out_num)%buffer(i1,j1,k1,sample) = &
-                                    output_fields(out_num)%buffer(i1,j1,k1,sample) + &
+                               buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = &
+                                    buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) + &
                                     field_out(i-is+1+hi,j-js+1+hj,k)
                             END IF
                          END IF
                       END DO
                    END DO
                 END DO
+                END ASSOCIATE
                 ! Minimum time value with masking
              ELSE IF ( reduced_k_range ) THEN
                 ksr= l_start(3)
                 ker= l_end(3)
-                output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,:,sample) = &
-                     &   output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,:,sample) + &
-                     &   field_out(f1:f2,f3:f4,ksr:ker)
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k = ksr, ker
+                   DO j = js, je
+                      DO i = is, ie
+                         buf(i-hi,j-hj,k-ksr+1,sample) = &
+                              & buf(i-hi,j-hj,k-ksr+1,sample) + field_out(i-is+1+hi,j-js+1+hj,k)
+                      END DO
+                   END DO
+                END DO
+                END ASSOCIATE
              ELSE
                 IF ( debug_diag_manager ) THEN
                    CALL update_bounds(out_num, is-hi, ie-hi, js-hj, je-hj, ks, ke)
                    CALL check_out_of_bounds(out_num, diag_field_id, err_msg=err_msg_local)
                    IF ( err_msg_local /= '' ) THEN
                       IF ( fms_error_handler('diag_manager_mod::send_data_3d', err_msg_local, err_msg) ) THEN
+                         IF ( dev_post ) CALL device_release(field_out, oor_mask)
                          DEALLOCATE(field_out)
                          DEALLOCATE(oor_mask)
                          RETURN
                       END IF
                    END IF
                 END IF
-                WHERE ( mask(f1:f2,f3:f4,ks:ke) ) &
-                     & output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) = &
-                     &  output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) + &
-                     &  field_out(f1:f2,f3:f4,ks:ke)
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k=ks, ke
+                   DO j=js, je
+                      DO i=is, ie
+                         IF ( mask(i-is+1+hi,j-js+1+hj,k) ) &
+                              & buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) + field_out(i-is+1+hi,j-js+1+hj,k)
+                      END DO
+                   END DO
+                END DO
+                END ASSOCIATE
              END IF
           ELSE
              IF ( need_compute ) THEN
-                DO k = l_start(3), l_end(3)
-                   k1 = k - l_start(3) + 1
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k = ksr, ker
                    DO j = js, je
                       DO i = is, ie
-                         IF ( l_start(1)+hi <=i.AND.i<=l_end(1)+hi.AND.l_start(2)+hj<=j.AND.j<=l_end(2)+hj) THEN
-                            i1 = i-l_start(1)-hi+1
-                            j1=  j-l_start(2)-hj+1
-                            output_fields(out_num)%buffer(i1,j1,k1,sample) = &
-                               &    output_fields(out_num)%buffer(i1,j1,k1,sample) + &
+                         IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
+                            buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = &
+                               &    buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) + &
                                &    field_out(i-is+1+hi,j-js+1+hj,k)
                          END IF
                       END DO
                    END DO
                 END DO
+                END ASSOCIATE
              ELSE IF ( reduced_k_range ) THEN
                 ksr= l_start(3)
                 ker= l_end(3)
-                output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,:,sample) = &
-                     &  output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,:,sample) + &
-                     &  field_out(f1:f2,f3:f4,ksr:ker)
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k = ksr, ker
+                   DO j = js, je
+                      DO i = is, ie
+                         buf(i-hi,j-hj,k-ksr+1,sample) = &
+                              & buf(i-hi,j-hj,k-ksr+1,sample) + field_out(i-is+1+hi,j-js+1+hj,k)
+                      END DO
+                   END DO
+                END DO
+                END ASSOCIATE
              ELSE
                 IF ( debug_diag_manager ) THEN
                    CALL update_bounds(out_num, is-hi, ie-hi, js-hj, je-hj, ks, ke)
                    CALL check_out_of_bounds(out_num, diag_field_id, err_msg=err_msg_local)
                    IF ( err_msg_local /= '' ) THEN
                       IF ( fms_error_handler('diag_manager_mod::send_data_3d', err_msg_local, err_msg) ) THEN
+                         IF ( dev_post ) CALL device_release(field_out, oor_mask)
                          DEALLOCATE(field_out)
                          DEALLOCATE(oor_mask)
                          RETURN
                       END IF
                    END IF
                 END IF
-                output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) = &
-                &    output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) + &
-                &    field_out(f1:f2,f3:f4,ks:ke)
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k=ks, ke
+                   DO j=js, je
+                      DO i=is, ie
+                         buf(i-hi,j-hj,k,sample) = buf(i-hi,j-hj,k,sample) + field_out(i-is+1+hi,j-js+1+hj,k)
+                      END DO
+                   END DO
+                END DO
+                END ASSOCIATE
              END IF
           END IF
           output_fields(out_num)%count_0d(sample) = 1
        ELSE  ! ( not average, not min, not max, not sum )
           output_fields(out_num)%count_0d(sample) = 1
           IF ( need_compute ) THEN
-             DO j = js, je
-                DO i = is, ie
-                   IF ( l_start(1)+hi <= i .AND. i <= l_end(1)+hi .AND. l_start(2)+hj <= j .AND. j <= l_end(2)+hj) THEN
-                      i1 = i-l_start(1)-hi+1
-                      j1 = j-l_start(2)-hj+1
-                      output_fields(out_num)%buffer(i1,j1,:,sample) =&
-                         & field_out(i-is+1+hi,j-js+1+hj,l_start(3):l_end(3))
-                   END IF
+             ksr = l_start(3)
+             ker = l_end(3)
+             ASSOCIATE (buf => output_fields(out_num)%buffer)
+             !$omp target teams loop collapse(3) if(dev_post)
+             DO k = ksr, ker
+                DO j = js, je
+                   DO i = is, ie
+                      IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
+                         buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = field_out(i-is+1+hi,j-js+1+hj,k)
+                      END IF
+                   END DO
                 END DO
              END DO
+             END ASSOCIATE
              ! instantaneous output
           ELSE IF ( reduced_k_range ) THEN
              ksr = l_start(3)
              ker = l_end(3)
-             output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,:,sample) = field_out(f1:f2,f3:f4,ksr:ker)
+             ASSOCIATE (buf => output_fields(out_num)%buffer)
+             !$omp target teams loop collapse(3) if(dev_post)
+             DO k = ksr, ker
+                DO j = js, je
+                   DO i = is, ie
+                      buf(i-hi,j-hj,k-ksr+1,sample) = field_out(i-is+1+hi,j-js+1+hj,k)
+                   END DO
+                END DO
+             END DO
+             END ASSOCIATE
           ELSE
              IF ( debug_diag_manager ) THEN
                 CALL update_bounds(out_num, is-hi, ie-hi, js-hj, je-hj, ks, ke)
                 CALL check_out_of_bounds(out_num, diag_field_id, err_msg=err_msg_local)
                 IF ( err_msg_local /= '' ) THEN
                    IF ( fms_error_handler('diag_manager_mod::send_data_3d', err_msg_local, err_msg) ) THEN
+                      IF ( dev_post ) CALL device_release(field_out, oor_mask)
                       DEALLOCATE(field_out)
                       DEALLOCATE(oor_mask)
                       RETURN
                    END IF
                 END IF
              END IF
-             output_fields(out_num)%buffer(is-hi:ie-hi,js-hj:je-hj,ks:ke,sample) = field_out(f1:f2,f3:f4,ks:ke)
+             ASSOCIATE (buf => output_fields(out_num)%buffer)
+             !$omp target teams loop collapse(3) if(dev_post)
+             DO k=ks, ke
+                DO j=js, je
+                   DO i=is, ie
+                      buf(i-hi,j-hj,k,sample) = field_out(i-is+1+hi,j-js+1+hj,k)
+                   END DO
+                END DO
+             END DO
+             END ASSOCIATE
           END IF
 
           IF ( PRESENT(mask) .AND. missvalue_present ) THEN
              IF ( need_compute ) THEN
-                DO k = l_start(3), l_end(3)
-                   k1 = k - l_start(3) + 1
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k = ksr, ker
                    DO j = js, je
                       DO i = is, ie
-                         IF ( l_start(1)+hi <= i .AND. i <= l_end(1)+hi .AND. l_start(2)+hj <= j .AND. &
-                            & j <= l_end(2)+hj ) THEN
-                            i1 = i-l_start(1)-hi+1
-                            j1 =  j-l_start(2)-hj+1
+                         IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
                             IF ( .NOT.mask(i-is+1+hi,j-js+1+hj,k) )&
-                                 & output_fields(out_num)%buffer(i1,j1,k1,sample) = missvalue
+                                 & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = missvalue
                          END IF
                       END DO
                    END DO
                 END DO
+                END ASSOCIATE
              ELSE IF ( reduced_k_range ) THEN
                 ksr= l_start(3)
                 ker= l_end(3)
-                DO k=ksr, ker
-                   k1= k - ksr + 1
-                   DO j=js, je
-                      DO i=is, ie
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k = ksr, ker
+                   DO j = js, je
+                      DO i = is, ie
                          IF ( .NOT.mask(i-is+1+hi,j-js+1+hj,k) ) &
-                              & output_fields(out_num)%buffer(i-hi,j-hj,k1,sample)= missvalue
+                              & buf(i-hi,j-hj,k-ksr+1,sample)= missvalue
                       END DO
                    END DO
                 END DO
+                END ASSOCIATE
              ELSE
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
                 DO k=ks, ke
                    DO j=js, je
                       DO i=is, ie
                          IF ( .NOT.mask(i-is+1+hi,j-js+1+hj,k) )&
-                              & output_fields(out_num)%buffer(i-hi,j-hj,k,sample)= missvalue
+                              & buf(i-hi,j-hj,k,sample)= missvalue
                       END DO
                    END DO
                 END DO
+                END ASSOCIATE
              END IF
           END IF
        END IF !average
@@ -3390,6 +4343,7 @@ END FUNCTION register_static_field
           CALL check_bounds_are_exact_static(out_num, diag_field_id, err_msg=err_msg_local)
           IF ( err_msg_local /= '' ) THEN
              IF ( fms_error_handler('diag_manager_mod::send_data_3d', err_msg_local, err_msg)) THEN
+                IF ( dev_post ) CALL device_release(field_out, oor_mask)
                 DEALLOCATE(field_out)
                 DEALLOCATE(oor_mask)
                 RETURN
@@ -3404,35 +4358,33 @@ END FUNCTION register_static_field
           IF ( need_compute ) THEN
              SELECT TYPE (rmask)
              TYPE IS (real(kind=r4_kind))
-                DO k = l_start(3), l_end(3)
-                   k1 = k - l_start(3) + 1
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k = ksr, ker
                    DO j = js, je
                       DO i = is, ie
-                         IF ( l_start(1)+hi <= i .AND. i <= l_end(1)+hi .AND. l_start(2)+hj <= j .AND.&
-                            & j <= l_end(2)+hj ) THEN
-                            i1 = i-l_start(1)-hi+1
-                            j1 =  j-l_start(2)-hj+1
-                            IF ( rmask(i-is+1+hi,j-js+1+hj,k) < 0.5_r4_kind ) &
-                                 & output_fields(out_num)%buffer(i1,j1,k1,sample) = missvalue
+                         IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
+                            IF ( rmask_ptr_r4(i-is+1+hi,j-js+1+hj,k) < 0.5_r4_kind ) &
+                                 & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = missvalue
                          END IF
                       END DO
                    END DO
                 END DO
+                END ASSOCIATE
              TYPE IS (real(kind=r8_kind))
-                DO k = l_start(3), l_end(3)
-                   k1 = k - l_start(3) + 1
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k = ksr, ker
                    DO j = js, je
                       DO i = is, ie
-                         IF ( l_start(1)+hi <= i .AND. i <= l_end(1)+hi .AND. l_start(2)+hj <= j .AND.&
-                            & j <= l_end(2)+hj ) THEN
-                            i1 = i-l_start(1)-hi+1
-                            j1 =  j-l_start(2)-hj+1
-                            IF ( rmask(i-is+1+hi,j-js+1+hj,k) < 0.5_r8_kind ) &
-                                 & output_fields(out_num)%buffer(i1,j1,k1,sample) = missvalue
+                         IF ( i_lo <= i .AND. i <= i_hi .AND. j_lo <= j .AND. j <= j_hi ) THEN
+                            IF ( rmask_ptr_r8(i-is+1+hi,j-js+1+hj,k) < 0.5_r8_kind ) &
+                                 & buf(i-i_lo+1,j-j_lo+1,k-ksr+1,sample) = missvalue
                          END IF
                       END DO
                    END DO
                 END DO
+                END ASSOCIATE
              CLASS DEFAULT
                 CALL error_mesg ('diag_manager_mod::send_data_3d',&
                      & 'The rmask is not one of the supported types of real(kind=4) or real(kind=8)', FATAL)
@@ -3442,46 +4394,53 @@ END FUNCTION register_static_field
              ker= l_end(3)
              SELECT TYPE (rmask)
              TYPE IS (real(kind=r4_kind))
-                DO k= ksr, ker
-                   k1 = k - ksr + 1
-                   DO j=js, je
-                      DO i=is, ie
-                         IF ( rmask(i-is+1+hi,j-js+1+hj,k) < 0.5_r4_kind ) &
-                              & output_fields(out_num)%buffer(i-hi,j-hj,k1,sample)= missvalue
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k = ksr, ker
+                   DO j = js, je
+                      DO i = is, ie
+                         IF ( rmask_ptr_r4(i-is+1+hi,j-js+1+hj,k) < 0.5_r4_kind ) &
+                              & buf(i-hi,j-hj,k-ksr+1,sample)= missvalue
                       END DO
                    END DO
                 END DO
+                END ASSOCIATE
              TYPE IS (real(kind=r8_kind))
-                DO k= ksr, ker
-                   k1 = k - ksr + 1
-                   DO j=js, je
-                      DO i=is, ie
-                         IF ( rmask(i-is+1+hi,j-js+1+hj,k) < 0.5_r8_kind ) &
-                              & output_fields(out_num)%buffer(i-hi,j-hj,k1,sample)= missvalue
+                ASSOCIATE (buf => output_fields(out_num)%buffer)
+                !$omp target teams loop collapse(3) if(dev_post)
+                DO k = ksr, ker
+                   DO j = js, je
+                      DO i = is, ie
+                         IF ( rmask_ptr_r8(i-is+1+hi,j-js+1+hj,k) < 0.5_r8_kind ) &
+                              & buf(i-hi,j-hj,k-ksr+1,sample)= missvalue
                       END DO
                    END DO
                 END DO
+                END ASSOCIATE
              CLASS DEFAULT
                 CALL error_mesg ('diag_manager_mod::send_data_3d',&
                      & 'The rmask is not one of the supported types of real(kind=4) or real(kind=8)', FATAL)
              END SELECT
           ELSE
+             ASSOCIATE (buf => output_fields(out_num)%buffer)
              SELECT TYPE (rmask)
              TYPE IS (real(kind=r4_kind))
+                !$omp target teams loop collapse(3) if(dev_post)
                 DO k=ks, ke
                    DO j=js, je
                       DO i=is, ie
-                         IF ( rmask(i-is+1+hi,j-js+1+hj,k) < 0.5_r4_kind ) &
-                              & output_fields(out_num)%buffer(i-hi,j-hj,k,sample)= missvalue
+                         IF ( rmask_ptr_r4(i-is+1+hi,j-js+1+hj,k) < 0.5_r4_kind ) &
+                              & buf(i-hi,j-hj,k,sample)= missvalue
                       END DO
                    END DO
                 END DO
              TYPE IS (real(kind=r8_kind))
+                !$omp target teams loop collapse(3) if(dev_post)
                 DO k=ks, ke
                    DO j=js, je
                       DO i=is, ie
-                         IF ( rmask(i-is+1+hi,j-js+1+hj,k) < 0.5_r8_kind ) &
-                              & output_fields(out_num)%buffer(i-hi,j-hj,k,sample)= missvalue
+                         IF ( rmask_ptr_r8(i-is+1+hi,j-js+1+hj,k) < 0.5_r8_kind ) &
+                              & buf(i-hi,j-hj,k,sample)= missvalue
                       END DO
                    END DO
                 END DO
@@ -3489,15 +4448,234 @@ END FUNCTION register_static_field
                 CALL error_mesg ('diag_manager_mod::send_data_3d',&
                      & 'The rmask is not one of the supported types of real(kind=4) or real(kind=8)', FATAL)
              END SELECT
+             END ASSOCIATE
           END IF
        END IF
 
     END DO num_out_fields
 
+    IF ( dev_post ) CALL device_release(field_out, oor_mask)
     DEALLOCATE(field_out)
     DEALLOCATE(oor_mask)
   endIF modern_if
   END FUNCTION diag_send_data
+
+  !> @brief Why an output field cannot be updated from a send_data post from the OpenMP device, or '' if it can.
+  !! Posts from the device cover time averages (also rms, pow and diurnal), sums, maxima and minima and
+  !! instantaneous values over the full field, a region or a reduced k range, with an rmask or a logical mask (with
+  !! or without a missing value, also one that changes with time) and with a valid range, from one thread.
+  FUNCTION device_post_unsupported(numthreads, active_omp_level) RESULT(reason)
+    INTEGER, INTENT(in) :: numthreads       !< Number of OpenMP threads of the caller
+    INTEGER, INTENT(in) :: active_omp_level !< OpenMP nesting level of the caller
+    CHARACTER(len=128) :: reason            !< Why the field cannot be updated, or ''
+
+    reason = ''
+    IF ( use_refactored_send ) reason = 'use_refactored_send is not supported'
+    IF ( debug_diag_manager ) reason = 'debug_diag_manager is not supported'
+    IF ( numthreads /= 1 .OR. active_omp_level > 1 ) reason = 'posts from OpenMP threads are not supported'
+  END FUNCTION device_post_unsupported
+
+  !> Create an OpenMP device copy of a temporary of send_data, without copying its values. It wraps the
+  !! directive only because nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_alloc_real_3d(a)
+    REAL, DIMENSION(:,:,:) :: a !< The temporary
+    !$omp target enter data map(alloc: a)
+  END SUBROUTINE device_alloc_real_3d
+
+  !> Release the OpenMP device copies of the data and out-of-range mask temporaries of diag_send_data. It wraps
+  !! the directive only because nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_release(field_out, oor_mask)
+    REAL, DIMENSION(:,:,:) :: field_out !< The copy of the field
+    LOGICAL, DIMENSION(:,:,:) :: oor_mask !< The out-of-range mask
+    !$omp target exit data map(release: field_out, oor_mask)
+  END SUBROUTINE device_release
+
+  !> Delete the OpenMP device copy of a temporary of send_data. It wraps the directive
+  !! only because nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_delete_real_3d(a)
+    REAL, DIMENSION(:,:,:) :: a !< The temporary
+    !$omp target exit data map(delete: a)
+  END SUBROUTINE device_delete_real_3d
+
+  !> Create an OpenMP device copy of a temporary of send_data, without copying its values. It wraps the
+  !! directive only because nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_alloc_r4_3d(a)
+    REAL(kind=r4_kind), DIMENSION(:,:,:) :: a !< The temporary
+    !$omp target enter data map(alloc: a)
+  END SUBROUTINE device_alloc_r4_3d
+
+  !> Delete the OpenMP device copy of a temporary of send_data. It wraps the directive
+  !! only because nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_delete_r4_3d(a)
+    REAL(kind=r4_kind), DIMENSION(:,:,:) :: a !< The temporary
+    !$omp target exit data map(delete: a)
+  END SUBROUTINE device_delete_r4_3d
+
+  !> Create an OpenMP device copy of a temporary of send_data, without copying its values. It wraps the
+  !! directive only because nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_alloc_r8_3d(a)
+    REAL(kind=r8_kind), DIMENSION(:,:,:) :: a !< The temporary
+    !$omp target enter data map(alloc: a)
+  END SUBROUTINE device_alloc_r8_3d
+
+  !> Delete the OpenMP device copy of a temporary of send_data. It wraps the directive
+  !! only because nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_delete_r8_3d(a)
+    REAL(kind=r8_kind), DIMENSION(:,:,:) :: a !< The temporary
+    !$omp target exit data map(delete: a)
+  END SUBROUTINE device_delete_r8_3d
+
+  !> Create an OpenMP device copy of a temporary of send_data, without copying its values. It wraps the
+  !! directive only because nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_alloc_logical_3d(a)
+    LOGICAL, DIMENSION(:,:,:) :: a !< The temporary
+    !$omp target enter data map(alloc: a)
+  END SUBROUTINE device_alloc_logical_3d
+
+  !> Delete the OpenMP device copy of a temporary of send_data. It wraps the directive
+  !! only because nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_delete_logical_3d(a)
+    LOGICAL, DIMENSION(:,:,:) :: a !< The temporary
+    !$omp target exit data map(delete: a)
+  END SUBROUTINE device_delete_logical_3d
+
+
+  !> Copy an argument of send_data to the OpenMP device unless it is there. It wraps the directive only because
+  !! nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_map_r4_2d(a)
+    REAL(kind=r4_kind), DIMENSION(:,:) :: a !< The argument
+    !$omp target enter data map(to: a)
+  END SUBROUTINE device_map_r4_2d
+
+  !> Drop the device copy of an argument of send_data if device_map made it. It wraps the directive only because
+  !! nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_unmap_r4_2d(a)
+    REAL(kind=r4_kind), DIMENSION(:,:) :: a !< The argument
+    !$omp target exit data map(release: a)
+  END SUBROUTINE device_unmap_r4_2d
+
+  !> Copy an argument of send_data to the OpenMP device unless it is there. It wraps the directive only because
+  !! nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_map_r4_3d(a)
+    REAL(kind=r4_kind), DIMENSION(:,:,:) :: a !< The argument
+    !$omp target enter data map(to: a)
+  END SUBROUTINE device_map_r4_3d
+
+  !> Drop the device copy of an argument of send_data if device_map made it. It wraps the directive only because
+  !! nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_unmap_r4_3d(a)
+    REAL(kind=r4_kind), DIMENSION(:,:,:) :: a !< The argument
+    !$omp target exit data map(release: a)
+  END SUBROUTINE device_unmap_r4_3d
+
+  !> Copy an argument of send_data to the OpenMP device unless it is there. It wraps the directive only because
+  !! nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_map_r8_2d(a)
+    REAL(kind=r8_kind), DIMENSION(:,:) :: a !< The argument
+    !$omp target enter data map(to: a)
+  END SUBROUTINE device_map_r8_2d
+
+  !> Drop the device copy of an argument of send_data if device_map made it. It wraps the directive only because
+  !! nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_unmap_r8_2d(a)
+    REAL(kind=r8_kind), DIMENSION(:,:) :: a !< The argument
+    !$omp target exit data map(release: a)
+  END SUBROUTINE device_unmap_r8_2d
+
+  !> Copy an argument of send_data to the OpenMP device unless it is there. It wraps the directive only because
+  !! nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_map_r8_3d(a)
+    REAL(kind=r8_kind), DIMENSION(:,:,:) :: a !< The argument
+    !$omp target enter data map(to: a)
+  END SUBROUTINE device_map_r8_3d
+
+  !> Drop the device copy of an argument of send_data if device_map made it. It wraps the directive only because
+  !! nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_unmap_r8_3d(a)
+    REAL(kind=r8_kind), DIMENSION(:,:,:) :: a !< The argument
+    !$omp target exit data map(release: a)
+  END SUBROUTINE device_unmap_r8_3d
+
+  !> Copy an argument of send_data to the OpenMP device unless it is there. It wraps the directive only because
+  !! nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_map_logical_2d(a)
+    LOGICAL, DIMENSION(:,:) :: a !< The argument
+    !$omp target enter data map(to: a)
+  END SUBROUTINE device_map_logical_2d
+
+  !> Drop the device copy of an argument of send_data if device_map made it. It wraps the directive only because
+  !! nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_unmap_logical_2d(a)
+    LOGICAL, DIMENSION(:,:) :: a !< The argument
+    !$omp target exit data map(release: a)
+  END SUBROUTINE device_unmap_logical_2d
+
+  !> Copy an argument of send_data to the OpenMP device unless it is there. It wraps the directive only because
+  !! nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_map_logical_3d(a)
+    LOGICAL, DIMENSION(:,:,:) :: a !< The argument
+    !$omp target enter data map(to: a)
+  END SUBROUTINE device_map_logical_3d
+
+  !> Drop the device copy of an argument of send_data if device_map made it. It wraps the directive only because
+  !! nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_unmap_logical_3d(a)
+    LOGICAL, DIMENSION(:,:,:) :: a !< The argument
+    !$omp target exit data map(release: a)
+  END SUBROUTINE device_unmap_logical_3d
+
+  !> Create an OpenMP device copy of a temporary of send_data, without copying its values. It wraps the
+  !! directive only because nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_alloc_r4_4d(a)
+    REAL(kind=r4_kind), DIMENSION(:,:,:,:) :: a !< The temporary
+    !$omp target enter data map(alloc: a)
+  END SUBROUTINE device_alloc_r4_4d
+
+  !> Delete the OpenMP device copy of a temporary of send_data. It wraps the directive
+  !! only because nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_delete_r4_4d(a)
+    REAL(kind=r4_kind), DIMENSION(:,:,:,:) :: a !< The temporary
+    !$omp target exit data map(delete: a)
+  END SUBROUTINE device_delete_r4_4d
+
+  !> Create an OpenMP device copy of a temporary of send_data, without copying its values. It wraps the
+  !! directive only because nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_alloc_r8_4d(a)
+    REAL(kind=r8_kind), DIMENSION(:,:,:,:) :: a !< The temporary
+    !$omp target enter data map(alloc: a)
+  END SUBROUTINE device_alloc_r8_4d
+
+  !> Delete the OpenMP device copy of a temporary of send_data. It wraps the directive
+  !! only because nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_delete_r8_4d(a)
+    REAL(kind=r8_kind), DIMENSION(:,:,:,:) :: a !< The temporary
+    !$omp target exit data map(delete: a)
+  END SUBROUTINE device_delete_r8_4d
+
+  !> Create an OpenMP device copy of a temporary of send_data, without copying its values. It wraps the
+  !! directive only because nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_alloc_logical_4d(a)
+    LOGICAL, DIMENSION(:,:,:,:) :: a !< The temporary
+    !$omp target enter data map(alloc: a)
+  END SUBROUTINE device_alloc_logical_4d
+
+  !> Delete the OpenMP device copy of a temporary of send_data. It wraps the directive
+  !! only because nvfortran struggles with inline ones in routines with CLASS(*) data.
+  SUBROUTINE device_delete_logical_4d(a)
+    LOGICAL, DIMENSION(:,:,:,:) :: a !< The temporary
+    !$omp target exit data map(delete: a)
+  END SUBROUTINE device_delete_logical_4d
+
+  !> Delete the OpenMP device copy of a real(kind=r4_kind) or real(kind=r8_kind) temporary of send_data.
+  SUBROUTINE device_delete_class_4d(a)
+    CLASS(*), DIMENSION(:,:,:,:) :: a !< The temporary
+    SELECT TYPE (a)
+    TYPE IS (real(kind=r4_kind))
+       CALL device_delete_r4_4d(a)
+    TYPE IS (real(kind=r8_kind))
+       CALL device_delete_r8_4d(a)
+    END SELECT
+  END SUBROUTINE device_delete_class_4d
 
   !> @brief Updates the output buffer for a field based on the data for current time step
   !! @return true if send is successful
@@ -3532,7 +4710,25 @@ END FUNCTION register_static_field
 
     !< The error checking is done in accept_data
     if (present(mask)) mask_local = mask
-    if (present(rmask)) rmask_local = rmask
+    if (present(rmask)) then
+      !< The copy is typed because nvfortran does not copy a polymorphic array correctly with an assignment
+      select type (rmask)
+      type is (real(kind=r8_kind))
+        allocate(real(kind=r8_kind) :: rmask_local(size(rmask,1), size(rmask,2), size(rmask,3), size(rmask,4)))
+        select type (rmask_copy => rmask_local)
+        type is (real(kind=r8_kind))
+          rmask_copy = rmask
+        end select
+      type is (real(kind=r4_kind))
+        allocate(real(kind=r4_kind) :: rmask_local(size(rmask,1), size(rmask,2), size(rmask,3), size(rmask,4)))
+        select type (rmask_copy => rmask_local)
+        type is (real(kind=r4_kind))
+          rmask_copy = rmask
+        end select
+      class default
+        rmask_local = rmask
+      end select
+    endif
 
     call fms_diag_object%fms_diag_accept_data(diag_field_id, field, mask_local, rmask_local, &
                                                           time, is_in, js_in, ks_in, ie_in, je_in, ke_in, weight, &
@@ -3729,14 +4925,19 @@ END FUNCTION register_static_field
     LOGICAL :: average, time_rms, need_compute, phys_window
     INTEGER :: in_num, file_num, freq, units
     INTEGER :: b1,b2,b3,b4 !< size of buffer along x,y,z,and diurnal axes
-    INTEGER :: i, j, k, m
+    INTEGER :: i, j, k, l, m
     REAL    :: missvalue, num
+    REAL    :: fill_value !< The value the buffer is reset to after an output
+    LOGICAL :: dev !< True if the buffer of the field is on the device
+    LOGICAL :: any_found !< True if the buffer holds a value other than the missing value
     writing_field = 0
 
     need_compute = output_fields(out_num)%need_compute
 
     in_num = output_fields(out_num)%input_field
     IF ( input_fields(in_num)%static ) RETURN
+    ! The buffer of a field posted from the device is averaged and reset there. The counts are on the host.
+    dev = output_fields(out_num)%buffer_on_device
 
     missvalue = input_fields(in_num)%missing_value
     missvalue_present = input_fields(in_num)%missing_value_present
@@ -3761,23 +4962,25 @@ END FUNCTION register_static_field
        b3=SIZE(output_fields(out_num)%buffer,3)
        b4=SIZE(output_fields(out_num)%buffer,4)
        IF ( input_fields(in_num)%mask_variant ) THEN
+          ASSOCIATE (buf => output_fields(out_num)%buffer, cnt => output_fields(out_num)%counter)
+          !$omp target teams loop collapse(4) if(dev)
           DO m=1, b4
              DO k=1, b3
                 DO j=1, b2
                    DO i=1, b1
-                      IF ( output_fields(out_num)%counter(i,j,k,m) > 0. )THEN
-                         output_fields(out_num)%buffer(i,j,k,m) = &
-                              & output_fields(out_num)%buffer(i,j,k,m)/output_fields(out_num)%counter(i,j,k,m)
-                         IF ( time_rms ) output_fields(out_num)%buffer(i,j,k,m) = &
-                              SQRT(output_fields(out_num)%buffer(i,j,k,m))
+                      IF ( cnt(i,j,k,m) > 0. )THEN
+                         buf(i,j,k,m) = buf(i,j,k,m)/cnt(i,j,k,m)
+                         IF ( time_rms ) buf(i,j,k,m) = SQRT(buf(i,j,k,m))
                       ELSE
-                         output_fields(out_num)%buffer(i,j,k,m) =  missvalue
+                         buf(i,j,k,m) =  missvalue
                       END IF
                    END DO
                 END DO
              END DO
           END DO
+          END ASSOCIATE
        ELSE  !not mask variant
+          ASSOCIATE (buf => output_fields(out_num)%buffer)
           DO m = 1, b4
              IF ( phys_window ) THEN
                 IF ( need_compute .OR. reduced_k_range ) THEN
@@ -3790,25 +4993,42 @@ END FUNCTION register_static_field
              END IF
              IF ( num > 0. ) THEN
                 IF ( missvalue_present ) THEN
+                   !$omp target teams loop collapse(3) if(dev)
                    DO k=1, b3
                       DO j=1, b2
                          DO i=1, b1
-                            IF ( output_fields(out_num)%buffer(i,j,k,m) /= missvalue ) THEN
-                               output_fields(out_num)%buffer(i,j,k,m) = output_fields(out_num)%buffer(i,j,k,m)/num
-                               IF ( time_rms ) output_fields(out_num)%buffer(i,j,k,m) =&
-                                    & SQRT(output_fields(out_num)%buffer(i,j,k,m))
+                            IF ( buf(i,j,k,m) /= missvalue ) THEN
+                               buf(i,j,k,m) = buf(i,j,k,m)/num
+                               IF ( time_rms ) buf(i,j,k,m) = SQRT(buf(i,j,k,m))
                             END IF
                          END DO
                       END DO
                    END DO
                 ELSE
-                   output_fields(out_num)%buffer(:,:,:,m) = output_fields(out_num)%buffer(:,:,:,m)/num
-                   IF ( time_rms ) output_fields(out_num)%buffer(:,:,:,m) =&
-                        & SQRT(output_fields(out_num)%buffer(:,:,:,m))
+                   !$omp target teams loop collapse(3) if(dev)
+                   DO k=1, b3
+                      DO j=1, b2
+                         DO i=1, b1
+                            buf(i,j,k,m) = buf(i,j,k,m)/num
+                            IF ( time_rms ) buf(i,j,k,m) = SQRT(buf(i,j,k,m))
+                         END DO
+                      END DO
+                   END DO
                 END IF
              ELSE IF ( .NOT. at_diag_end ) THEN
                 IF ( missvalue_present ) THEN
-                   IF(ANY(output_fields(out_num)%buffer /= missvalue)) THEN
+                   any_found = .FALSE.
+                   !$omp target teams loop collapse(4) reduction(.or.:any_found) map(tofrom: any_found) if(dev)
+                   DO l=1, b4
+                      DO k=1, b3
+                         DO j=1, b2
+                            DO i=1, b1
+                               IF ( buf(i,j,k,l) /= missvalue ) any_found = .TRUE.
+                            END DO
+                         END DO
+                      END DO
+                   END DO
+                   IF ( any_found ) THEN
                       WRITE (error_string,'(a,"/",a)')&
                            & TRIM(input_fields(in_num)%module_name), &
                            & TRIM(output_fields(out_num)%output_name)
@@ -3818,14 +5038,36 @@ END FUNCTION register_static_field
                 END IF
              END IF
           END DO
+          END ASSOCIATE
        END IF ! mask_variant
     ELSE IF ( time_min .OR. time_max ) THEN
        IF ( missvalue_present ) THEN
-          WHERE ( ABS(output_fields(out_num)%buffer) == MIN_VALUE )
-             output_fields(out_num)%buffer = missvalue
-          END WHERE
+          b1 = SIZE(output_fields(out_num)%buffer,1)
+          b2 = SIZE(output_fields(out_num)%buffer,2)
+          b3 = SIZE(output_fields(out_num)%buffer,3)
+          b4 = SIZE(output_fields(out_num)%buffer,4)
+          ASSOCIATE (buf => output_fields(out_num)%buffer)
+          !$omp target teams loop collapse(4) if(dev)
+          DO m = 1, b4
+             DO k = 1, b3
+                DO j = 1, b2
+                   DO i = 1, b1
+                      IF ( ABS(buf(i,j,k,m)) == MIN_VALUE ) buf(i,j,k,m) = missvalue
+                   END DO
+                END DO
+             END DO
+          END DO
+          END ASSOCIATE
        END IF ! if missvalue is NOT present buffer retains max_value or min_value
     END IF !average
+
+    ! The output below uses the host copy of the buffer.
+    IF ( dev ) THEN
+       ASSOCIATE (b => output_fields(out_num)%buffer)
+          !$omp target update from(b)
+       END ASSOCIATE
+       output_fields(out_num)%buffer_host_current = .TRUE.
+    END IF
 
     ! Output field
     IF ( at_diag_end .AND. freq == END_OF_RUN ) output_fields(out_num)%next_output = time
@@ -3865,13 +5107,47 @@ END FUNCTION register_static_field
        output_fields(out_num)%count_0d(:) = 0.0
        output_fields(out_num)%num_elements(:) = 0
        IF ( time_max ) THEN
-          output_fields(out_num)%buffer = MAX_VALUE
+          fill_value = MAX_VALUE
        ELSE IF ( time_min ) THEN
-          output_fields(out_num)%buffer = MIN_VALUE
+          fill_value = MIN_VALUE
        ELSE
-          output_fields(out_num)%buffer = EMPTY
+          fill_value = EMPTY
        END IF
-       IF ( input_fields(in_num)%mask_variant .AND. average ) output_fields(out_num)%counter = 0.0
+       b1 = SIZE(output_fields(out_num)%buffer,1)
+       b2 = SIZE(output_fields(out_num)%buffer,2)
+       b3 = SIZE(output_fields(out_num)%buffer,3)
+       b4 = SIZE(output_fields(out_num)%buffer,4)
+       ASSOCIATE (buf => output_fields(out_num)%buffer)
+       !$omp target teams loop collapse(4) if(dev)
+       DO m = 1, b4
+          DO k = 1, b3
+             DO j = 1, b2
+                DO i = 1, b1
+                   buf(i,j,k,m) = fill_value
+                END DO
+             END DO
+          END DO
+       END DO
+       END ASSOCIATE
+       IF ( dev ) output_fields(out_num)%buffer_host_current = .FALSE.
+       IF ( input_fields(in_num)%mask_variant .AND. average ) THEN
+          b1 = SIZE(output_fields(out_num)%counter,1)
+          b2 = SIZE(output_fields(out_num)%counter,2)
+          b3 = SIZE(output_fields(out_num)%counter,3)
+          b4 = SIZE(output_fields(out_num)%counter,4)
+          ASSOCIATE (cnt => output_fields(out_num)%counter)
+          !$omp target teams loop collapse(4) if(dev)
+          DO m = 1, b4
+             DO k = 1, b3
+                DO j = 1, b2
+                   DO i = 1, b1
+                      cnt(i,j,k,m) = 0.0
+                   END DO
+                END DO
+             END DO
+          END DO
+          END ASSOCIATE
+       END IF
     END IF
   END FUNCTION writing_field
 
@@ -3991,12 +5267,29 @@ END FUNCTION register_static_field
     TYPE(time_type), INTENT(in) :: time
 
     INTEGER :: file
+    INTEGER :: out_num
 
     IF ( do_diag_field_log ) THEN
        close (diag_log_unit)
     END IF
     DO file = 1, num_files
        CALL closing_file(file, time)
+    END DO
+    ! Release the device copies of the buffers of fields posted from the device.
+    DO out_num = 1, num_output_fields
+       IF ( output_fields(out_num)%buffer_on_device ) THEN
+          ASSOCIATE (b => output_fields(out_num)%buffer)
+             !$omp target exit data map(delete: b)
+          END ASSOCIATE
+          IF ( input_fields(output_fields(out_num)%input_field)%mask_variant .AND. &
+               & output_fields(out_num)%time_average ) THEN
+             ASSOCIATE (b => output_fields(out_num)%counter)
+                !$omp target exit data map(delete: b)
+             END ASSOCIATE
+          END IF
+          output_fields(out_num)%buffer_on_device = .FALSE.
+          output_fields(out_num)%buffer_host_current = .TRUE.
+       END IF
     END DO
     if (allocated(fileobjU)) deallocate(fileobjU)
     if (allocated(fileobj)) deallocate(fileobj)
@@ -4085,6 +5378,7 @@ END FUNCTION register_static_field
   !> @brief Initialize Diagnostics Manager.
   !! @details Open and read diag_table. Select fields and files for diagnostic output.
   SUBROUTINE diag_manager_init(diag_model_subset, time_init, err_msg)
+!$  USE omp_lib, ONLY: omp_get_default_device, omp_get_num_devices
     INTEGER, OPTIONAL, INTENT(IN) :: diag_model_subset
     INTEGER, DIMENSION(6), OPTIONAL, INTENT(IN) :: time_init !< Model time diag_manager initialized
     CHARACTER(len=*), INTENT(out), OPTIONAL :: err_msg
@@ -4099,6 +5393,8 @@ END FUNCTION register_static_field
     INTEGER :: stdlog_unit, stdout_unit
     integer :: j
     CHARACTER(len=256) :: err_msg_local
+!$  INTEGER :: default_device !< OpenMP default device number
+!$  INTEGER :: num_devices    !< Number of OpenMP devices
 
     NAMELIST /diag_manager_nml/ append_pelist_name, mix_snapshot_average_fields, max_output_fields, &
          & max_input_fields, max_axes, do_diag_field_log, write_bytes_in_file, debug_diag_manager,&
@@ -4118,6 +5414,12 @@ END FUNCTION register_static_field
     ! These init routine only write out the version number to the log file
     call diag_util_init()
     call diag_data_init()
+
+    ! Posts with on_device=.true. update the buffers on the device only if OpenMP target regions run on one, that
+    ! is, if the default device is not the host. Without OpenMP, these lines are comments.
+!$  default_device = omp_get_default_device()
+!$  num_devices = omp_get_num_devices()
+!$  device_posts = default_device >= 0 .AND. default_device < num_devices
 
     ! Determine pack_size from how many bytes a real value has (how compiled)
     pack_size = SIZE(TRANSFER(0.0_DblKind, (/0.0, 0.0, 0.0, 0.0/)))
@@ -4624,18 +5926,37 @@ END FUNCTION register_static_field
   END SUBROUTINE diag_field_add_cell_measures
 
   !> @brief Copies a 3d buffer to a 4d buffer
-  subroutine copy_3d_to_4d(data_in, data_out, field_name)
-    class (*),        intent(in) :: data_in(:,:,:) !< Data to copy
+  subroutine copy_3d_to_4d(data_in, data_out, field_name, on_device)
+    class (*),        intent(in), target :: data_in(:,:,:) !< Data to copy
     character(len=*), intent(in) :: field_name     !< Name of the field copying (for error messages)
     class (*), allocatable, intent(out) :: data_out(:,:,:,:) !< 4D version of the data
+    logical,          intent(in) :: on_device      !< If true, data_in is current on the OpenMP device, and the copy
+                                                   !! is made there
 
+    real(kind=r4_kind), pointer :: in_r4(:,:,:) !< data_in with lower bounds of 1, if r4
+    real(kind=r8_kind), pointer :: in_r8(:,:,:) !< data_in with lower bounds of 1, if r8
+    integer :: i, j, k, n1, n2, n3
+
+    n1 = size(data_in,1)
+    n2 = size(data_in,2)
+    n3 = size(data_in,3)
     !TODO this should be extended to integers
+    ! Bounds remapping gives the pointers lower bounds of 1, which nvfortran does not give polymorphic dummies.
     select type(data_in)
     type is (real(kind=r8_kind))
       allocate(real(kind=r8_kind) :: data_out(1:size(data_in,1), 1:size(data_in,2), 1:size(data_in,3), 1))
       select type (data_out)
       type is (real(kind=r8_kind))
-        data_out(:,:,:,1) = data_in
+        if (on_device) call device_alloc_r8_4d(data_out)
+        in_r8(1:,1:,1:) => data_in
+        !$omp target teams loop collapse(3) if(on_device)
+        do k = 1, n3
+          do j = 1, n2
+            do i = 1, n1
+              data_out(i,j,k,1) = in_r8(i,j,k)
+            enddo
+          enddo
+        enddo
       class default
         call mpp_error(FATAL, "The copy of "//trim(field_name)//&
           " was not allocated to the correct type (r8_kind). This shouldn't have happened")
@@ -4644,7 +5965,16 @@ END FUNCTION register_static_field
       allocate(real(kind=r4_kind) :: data_out(1:size(data_in,1), 1:size(data_in,2), 1:size(data_in,3), 1))
       select type (data_out)
       type is (real(kind=r4_kind))
-        data_out(:,:,:,1) = data_in
+        if (on_device) call device_alloc_r4_4d(data_out)
+        in_r4(1:,1:,1:) => data_in
+        !$omp target teams loop collapse(3) if(on_device)
+        do k = 1, n3
+          do j = 1, n2
+            do i = 1, n1
+              data_out(i,j,k,1) = in_r4(i,j,k)
+            enddo
+          enddo
+        enddo
       class default
         call mpp_error(FATAL, "The copy of "//trim(field_name)//&
           " was not allocated to the correct type (r4_kind). This shouldn't have happened")

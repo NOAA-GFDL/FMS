@@ -80,13 +80,15 @@ if (.not. checking_crashes) then
   call compare_result("base_date", my_yaml%get_basedate(), (/2, 1, 1, 0, 0 , 0 /))
   call check_base_time()
 
-  call compare_result("title", my_yaml%get_title(), "test_diag_manager")
+  !< The strings are trimmed because nvfortran passes the result of a function that returns a deferred length
+  !! character to a class(*) dummy with length 0
+  call compare_result("title", trim(my_yaml%get_title()), "test_diag_manager")
 
   diag_files => my_yaml%diag_files
   call compare_result("nfiles", size(diag_files), 3) !< the fourth file has file_write = false so it doesn't count
   call compare_diag_files(diag_files)
 
-  diag_fields = my_yaml%get_diag_fields()
+  call my_yaml%copy_diag_fields(diag_fields)
   call compare_result("nfields", size(diag_fields), 3) !< the fourth variable has var_write = false so it doesn't count
   call compare_diag_fields(diag_fields)
 
@@ -103,18 +105,18 @@ if (.not. checking_crashes) then
   if (indices(1) .ne. 2 .and. indices(2) .ne. 1) &
     call mpp_error(FATAL, 'sst was supposed to be found in indices 1 and 2')
 
-  diag_fields = get_diag_fields_entries(indices)
+  call copy_diag_fields_entries(indices, diag_fields)
   call compare_result("sst - nfields", size(diag_fields), 2)
-  call compare_result("sst - fieldname", diag_fields(1)%get_var_varname(), "sst")
-  call compare_result("sst - fieldname", diag_fields(2)%get_var_varname(), "sst")
+  call compare_result("sst - fieldname", trim(diag_fields(1)%get_var_varname()), "sst")
+  call compare_result("sst - fieldname", trim(diag_fields(2)%get_var_varname()), "sst")
   deallocate(diag_fields)
 
   diag_files_ids = get_diag_files_id(indices)
 
   diag_files => my_yaml%diag_files(1:2)
   call compare_result("sst - nfiles", size(diag_files), 2)
-  call compare_result("sst - filename", diag_files(2)%get_file_fname(), "normal")
-  call compare_result("sst - filename", diag_files(1)%get_file_fname(), "wild_card_name%4yr%2mo%2dy%2hr")
+  call compare_result("sst - filename", trim(diag_files(2)%get_file_fname()), "normal")
+  call compare_result("sst - filename", trim(diag_files(1)%get_file_fname()), "wild_card_name%4yr%2mo%2dy%2hr")
   nullify(diag_files)
   deallocate(indices)
 
@@ -154,33 +156,33 @@ subroutine compare_diag_fields(res)
   type(diagYamlFilesVar_type), intent(in) :: res(:)          !< diag_field info read from yaml file
   character (len=255), dimension(:, :), allocatable :: var_attributes !< Variable attributes
 
-  call compare_result("var_fname 1", res(1)%get_var_fname(), "wild_card_name%4yr%2mo%2dy%2hr")
-  call compare_result("var_fname 2", res(2)%get_var_fname(), "normal")
-  call compare_result("var_fname 3", res(3)%get_var_fname(), "normal2")
+  call compare_result("var_fname 1", trim(res(1)%get_var_fname()), "wild_card_name%4yr%2mo%2dy%2hr")
+  call compare_result("var_fname 2", trim(res(2)%get_var_fname()), "normal")
+  call compare_result("var_fname 3", trim(res(3)%get_var_fname()), "normal2")
 
-  call compare_result("var_varname 1", res(1)%get_var_varname(), "sst")
-  call compare_result("var_varname 2", res(2)%get_var_varname(), "sst")
-  call compare_result("var_varname 3", res(3)%get_var_varname(), "sstt")
+  call compare_result("var_varname 1", trim(res(1)%get_var_varname()), "sst")
+  call compare_result("var_varname 2", trim(res(2)%get_var_varname()), "sst")
+  call compare_result("var_varname 3", trim(res(3)%get_var_varname()), "sstt")
 
   call compare_result("var_reduction 1", res(1)%get_var_reduction(), time_average)
   call compare_result("var_reduction 2", res(2)%get_var_reduction(), time_average)
   call compare_result("var_reduction 3", res(3)%get_var_reduction(), time_none)
 
-  call compare_result("var_module 1", res(1)%get_var_module(), "test_diag_manager_mod")
-  call compare_result("var_module 2", res(2)%get_var_module(), "test_diag_manager_mod")
-  call compare_result("var_module 3", res(3)%get_var_module(), "test_diag_manager_mod")
+  call compare_result("var_module 1", trim(res(1)%get_var_module()), "test_diag_manager_mod")
+  call compare_result("var_module 2", trim(res(2)%get_var_module()), "test_diag_manager_mod")
+  call compare_result("var_module 3", trim(res(3)%get_var_module()), "test_diag_manager_mod")
 
   call compare_result("var_kind 1", res(1)%get_var_kind(), r4)
   call compare_result("var_kind 2", res(2)%get_var_kind(), r4)
   call compare_result("var_kind 3", res(3)%get_var_kind(), r4)
 
-  call compare_result("var_outname 1", res(1)%get_var_outname(), "sst")
-  call compare_result("var_outname 2", res(2)%get_var_outname(), "sst")
-  call compare_result("var_outname 3", res(3)%get_var_outname(), "sstt")
+  call compare_result("var_outname 1", trim(res(1)%get_var_outname()), "sst")
+  call compare_result("var_outname 2", trim(res(2)%get_var_outname()), "sst")
+  call compare_result("var_outname 3", trim(res(3)%get_var_outname()), "sstt")
 
-  call compare_result("var_longname 1", res(1)%get_var_longname(), "")
-  call compare_result("var_longname 2", res(2)%get_var_longname(), "")
-  call compare_result("var_longname 3", res(3)%get_var_longname(), "S S T")
+  call compare_result("var_longname 1", trim(res(1)%get_var_longname()), "")
+  call compare_result("var_longname 2", trim(res(2)%get_var_longname()), "")
+  call compare_result("var_longname 3", trim(res(3)%get_var_longname()), "S S T")
 
   if (res(1)%is_var_attributes()) call mpp_error(FATAL, "The variable attributes for the first file was set?")
 
@@ -202,9 +204,9 @@ subroutine compare_diag_files(res)
   character (len=255), dimension(:), allocatable :: varlist !< List of variables
   character (len=255), dimension(:, :), allocatable :: global_meta !< List of global meta
 
-  call compare_result("file_fname 1", res(1)%get_file_fname(), "wild_card_name%4yr%2mo%2dy%2hr")
-  call compare_result("file_fname 2", res(2)%get_file_fname(), "normal")
-  call compare_result("file_fname 3", res(3)%get_file_fname(), "normal2")
+  call compare_result("file_fname 1", trim(res(1)%get_file_fname()), "wild_card_name%4yr%2mo%2dy%2hr")
+  call compare_result("file_fname 2", trim(res(2)%get_file_fname()), "normal")
+  call compare_result("file_fname 3", trim(res(3)%get_file_fname()), "normal2")
 
   call compare_result("get_filename_time 1", res(1)%get_filename_time(), end_time)
   call compare_result("get_filename_time 2", res(2)%get_filename_time(), middle_time)
@@ -222,9 +224,9 @@ subroutine compare_diag_files(res)
   call compare_result("file_timeunit 2", res(2)%get_file_timeunit(), DIAG_HOURS)
   call compare_result("file_timeunit 3", res(3)%get_file_timeunit(), DIAG_HOURS)
 
-  call compare_result("file_unlimdim 1", res(1)%get_file_unlimdim(), "time")
-  call compare_result("file_unlimdim 2", res(2)%get_file_unlimdim(), "records")
-  call compare_result("file_unlimdim 3", res(3)%get_file_unlimdim(), "records")
+  call compare_result("file_unlimdim 1", trim(res(1)%get_file_unlimdim()), "time")
+  call compare_result("file_unlimdim 2", trim(res(2)%get_file_unlimdim()), "records")
+  call compare_result("file_unlimdim 3", trim(res(3)%get_file_unlimdim()), "records")
 
   call compare_result("file_new_file_freq 1", res(1)%get_file_new_file_freq(), 6)
   call compare_result("file_new_file_freq 2", res(2)%get_file_new_file_freq(), DIAG_NULL)

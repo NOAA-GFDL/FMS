@@ -64,6 +64,10 @@ type :: fmsDiagOutputBuffer_type
   integer               :: unlmited_dimension !< Unlimited dimension index of the last write for this output buffer
   type(time_type)       :: time               !< The last time the data was received
   type(time_type)       :: next_output        !< The next time to output the data
+  logical               :: mask_variant = .false. !< .True. if the mask changes over time, so weight_sum is an array
+  logical               :: on_device = .false.   !< .True. if buffer is on the OpenMP device, because the field is
+                                                 !! posted from the device
+  logical               :: host_current = .true. !< .True. if the host copy of buffer holds the latest values
 
   contains
   procedure :: get_buffer_name
@@ -104,6 +108,9 @@ type :: fmsDiagOutputBuffer_type
   procedure :: set_diurnal_sample_size
   procedure :: set_diurnal_section_index
   procedure :: get_remapped_diurnal_data
+  procedure :: map_to_device
+  procedure :: device_to_host
+  procedure :: delete_device
 end type fmsDiagOutputBuffer_type
 
 ! public types
@@ -194,6 +201,7 @@ subroutine allocate_buffer(this, buff_type, ndim, buff_sizes, mask_variant, fiel
            "The buff_type value passed to allocate a buffer is not a r8, r4, i8, or i4" // &
            "for field:" // field_name, FATAL)
   end select
+  this%mask_variant = mask_variant
   if (mask_variant) then
     allocate(this%weight_sum(buff_sizes(1),buff_sizes(2),buff_sizes(3),buff_sizes(4)))
   else
@@ -231,19 +239,32 @@ subroutine get_buffer (this, buff_out, field_name)
   buff_size(4) = size(this%buffer,4)
   buff_size(5) = size(this%buffer,5)
 
+  !< The copy is typed because nvfortran does not assign to a polymorphic array correctly
   select type (buff=>this%buffer)
     type is (real(r4_kind))
       allocate(real(r4_kind) :: buff_out(buff_size(1), buff_size(2), buff_size(3), buff_size(4), buff_size(5)))
-      buff_out = buff
+      select type (copy => buff_out)
+        type is (real(r4_kind))
+          copy = buff
+      end select
     type is (real(r8_kind))
       allocate(real(r8_kind) :: buff_out(buff_size(1), buff_size(2), buff_size(3), buff_size(4), buff_size(5)))
-      buff_out = buff
+      select type (copy => buff_out)
+        type is (real(r8_kind))
+          copy = buff
+      end select
     type is (integer(i4_kind))
       allocate(integer(i4_kind) :: buff_out(buff_size(1), buff_size(2), buff_size(3), buff_size(4), buff_size(5)))
-      buff_out = buff
+      select type (copy => buff_out)
+        type is (integer(i4_kind))
+          copy = buff
+      end select
     type is (integer(i8_kind))
       allocate(integer(i8_kind) :: buff_out(buff_size(1), buff_size(2), buff_size(3), buff_size(4), buff_size(5)))
-      buff_out = buff
+      select type (copy => buff_out)
+        type is (integer(i8_kind))
+          copy = buff
+      end select
     class default
       call mpp_error(FATAL, "get_buffer: buffer allocated to invalid type(must be integer or real, kind size 4 or 8)."&
                             //"field name: "// field_name)
@@ -256,28 +277,47 @@ subroutine initialize_buffer (this, reduction_method, field_name)
   integer,                         intent(in)    :: reduction_method !< The reduction method for the field
   character(len=*),                intent(in)    :: field_name       !< field name for error output
 
+  real(kind=r8_kind) :: fill_r8 !< The value a real(r8_kind) buffer is set to
+  real(kind=r4_kind) :: fill_r4 !< The value a real(r4_kind) buffer is set to
+  integer :: i, j, k, l, m, n1, n2, n3, n4, n5 !< For looping
+  logical :: dev !< .True. if the buffer is on the OpenMP device, where it is set
+
   if(.not. allocated(this%buffer)) call mpp_error(FATAL, 'initialize_buffer: field:'// field_name // &
       'buffer not yet allocated, allocate_buffer() must be called on this object first.')
 
+  dev = this%on_device
+  n1 = size(this%buffer,1)
+  n2 = size(this%buffer,2)
+  n3 = size(this%buffer,3)
+  n4 = size(this%buffer,4)
+  n5 = size(this%buffer,5)
   select type(buff => this%buffer)
   type is(real(r8_kind))
     select case (reduction_method)
     case (time_min)
-      buff = real(MIN_VALUE, kind=r8_kind)
+      fill_r8 = real(MIN_VALUE, kind=r8_kind)
     case (time_max)
-      buff = real(MAX_VALUE, kind=r8_kind)
+      fill_r8 = real(MAX_VALUE, kind=r8_kind)
     case default
-      buff = real(EMPTY, kind=r8_kind)
+      fill_r8 = real(EMPTY, kind=r8_kind)
     end select
+    !$omp target teams loop collapse(5) if(dev)
+    do m = 1, n5 ; do l = 1, n4 ; do k = 1, n3 ; do j = 1, n2 ; do i = 1, n1
+      buff(i,j,k,l,m) = fill_r8
+    enddo ; enddo ; enddo ; enddo ; enddo
   type is(real(r4_kind))
     select case (reduction_method)
     case (time_min)
-      buff = real(MIN_VALUE, kind=r4_kind)
+      fill_r4 = real(MIN_VALUE, kind=r4_kind)
     case (time_max)
-      buff = real(MAX_VALUE, kind=r4_kind)
+      fill_r4 = real(MAX_VALUE, kind=r4_kind)
     case default
-      buff = real(EMPTY, kind=r4_kind)
+      fill_r4 = real(EMPTY, kind=r4_kind)
     end select
+    !$omp target teams loop collapse(5) if(dev)
+    do m = 1, n5 ; do l = 1, n4 ; do k = 1, n3 ; do j = 1, n2 ; do i = 1, n1
+      buff(i,j,k,l,m) = fill_r4
+    enddo ; enddo ; enddo ; enddo ; enddo
   type is(integer(i8_kind))
     select case (reduction_method)
     case (time_min)
@@ -497,6 +537,8 @@ subroutine write_buffer(this, fms2io_fileobj, unlim_dim_level, is_diurnal)
 
   call this%initialize_buffer(diag_yaml%diag_fields(this%yaml_id)%get_var_reduction(), &
     diag_yaml%diag_fields(this%yaml_id)%get_var_outname())
+  !< A buffer on the device was reset there, so its host copy (just written) is out of date
+  if (this%on_device) this%host_current = .false.
   !TODO Set the counters back to 0
 end subroutine write_buffer
 
@@ -509,7 +551,10 @@ subroutine write_buffer_wrapper_netcdf(this, fms2io_fileobj, unlim_dim_level, is
                                                        !! reductions so buffer data can be remapped
   character(len=:), allocatable :: varname !< name of the variable
   logical :: using_diurnal !< local copy of is_diurnal if present
-  class(*), allocatable                        :: buff_ptr(:,:,:,:,:) !< pointer for buffer to write
+  class(*), allocatable, target                :: buff_ptr(:,:,:,:,:) !< pointer for buffer to write
+  class(*), pointer :: p1(:), p2(:,:), p3(:,:,:), p4(:,:,:,:) !< Sections of buff_ptr to write. They are passed
+      !! as pointers because nvfortran mangles a section of a CLASS(*) array passed directly to a CLASS(*) dummy:
+      !! with ':' the dummy gets lower bounds of 0, and with explicit bounds its data are not copied in.
 
   using_diurnal = .false.
   if( present(is_diurnal) ) using_diurnal = is_diurnal
@@ -524,15 +569,19 @@ subroutine write_buffer_wrapper_netcdf(this, fms2io_fileobj, unlim_dim_level, is
   case (0)
     call write_data(fms2io_fileobj, varname, buff_ptr(1,1,1,1,1), unlim_dim_level=unlim_dim_level)
   case (1)
-    call write_data(fms2io_fileobj, varname, buff_ptr(:,1,1,1,1), unlim_dim_level=unlim_dim_level)
+    p1 => buff_ptr(:,1,1,1,1)
+    call write_data(fms2io_fileobj, varname, p1, unlim_dim_level=unlim_dim_level)
   case (2)
-    call write_data(fms2io_fileobj, varname, buff_ptr(:,:,1,1,1), unlim_dim_level=unlim_dim_level)
+    p2 => buff_ptr(:,:,1,1,1)
+    call write_data(fms2io_fileobj, varname, p2, unlim_dim_level=unlim_dim_level)
   case (3)
-    call write_data(fms2io_fileobj, varname, buff_ptr(:,:,:,1,1), unlim_dim_level=unlim_dim_level)
+    p3 => buff_ptr(:,:,:,1,1)
+    call write_data(fms2io_fileobj, varname, p3, unlim_dim_level=unlim_dim_level)
   case (4)
-    call write_data(fms2io_fileobj, varname, buff_ptr(:,:,:,:,1), unlim_dim_level=unlim_dim_level)
+    p4 => buff_ptr(:,:,:,:,1)
+    call write_data(fms2io_fileobj, varname, p4, unlim_dim_level=unlim_dim_level)
   case (5)
-    call write_data(fms2io_fileobj, varname, buff_ptr(:,:,:,:,:), unlim_dim_level=unlim_dim_level)
+    call write_data(fms2io_fileobj, varname, buff_ptr, unlim_dim_level=unlim_dim_level)
   end select
 end subroutine write_buffer_wrapper_netcdf
 
@@ -546,7 +595,10 @@ subroutine write_buffer_wrapper_domain(this, fms2io_fileobj, unlim_dim_level, is
 
   character(len=:), allocatable :: varname !< name of the variable
   logical :: using_diurnal !< local copy of is_diurnal if present
-  class(*), allocatable                        :: buff_ptr(:,:,:,:,:) !< pointer to buffer to write
+  class(*), allocatable, target                :: buff_ptr(:,:,:,:,:) !< pointer to buffer to write
+  class(*), pointer :: p1(:), p2(:,:), p3(:,:,:), p4(:,:,:,:) !< Sections of buff_ptr to write. They are passed
+      !! as pointers because nvfortran mangles a section of a CLASS(*) array passed directly to a CLASS(*) dummy:
+      !! with ':' the dummy gets lower bounds of 0, and with explicit bounds its data are not copied in.
 
   using_diurnal = .false.
   if( present(is_diurnal) ) using_diurnal = is_diurnal
@@ -561,15 +613,19 @@ subroutine write_buffer_wrapper_domain(this, fms2io_fileobj, unlim_dim_level, is
   case (0)
     call write_data(fms2io_fileobj, varname, buff_ptr(1,1,1,1,1), unlim_dim_level=unlim_dim_level)
   case (1)
-    call write_data(fms2io_fileobj, varname, buff_ptr(:,1,1,1,1), unlim_dim_level=unlim_dim_level)
+    p1 => buff_ptr(:,1,1,1,1)
+    call write_data(fms2io_fileobj, varname, p1, unlim_dim_level=unlim_dim_level)
   case (2)
-    call write_data(fms2io_fileobj, varname, buff_ptr(:,:,1,1,1), unlim_dim_level=unlim_dim_level)
+    p2 => buff_ptr(:,:,1,1,1)
+    call write_data(fms2io_fileobj, varname, p2, unlim_dim_level=unlim_dim_level)
   case (3)
-    call write_data(fms2io_fileobj, varname, buff_ptr(:,:,:,1,1), unlim_dim_level=unlim_dim_level)
+    p3 => buff_ptr(:,:,:,1,1)
+    call write_data(fms2io_fileobj, varname, p3, unlim_dim_level=unlim_dim_level)
   case (4)
-    call write_data(fms2io_fileobj, varname, buff_ptr(:,:,:,:,1), unlim_dim_level=unlim_dim_level)
+    p4 => buff_ptr(:,:,:,:,1)
+    call write_data(fms2io_fileobj, varname, p4, unlim_dim_level=unlim_dim_level)
   case (5)
-    call write_data(fms2io_fileobj, varname, buff_ptr(:,:,:,:,:), unlim_dim_level=unlim_dim_level)
+    call write_data(fms2io_fileobj, varname, buff_ptr, unlim_dim_level=unlim_dim_level)
   end select
 end subroutine write_buffer_wrapper_domain
 
@@ -583,7 +639,10 @@ subroutine write_buffer_wrapper_u(this, fms2io_fileobj, unlim_dim_level, is_diur
 
   character(len=:), allocatable :: varname !< name of the variable
   logical :: using_diurnal !< local copy of is_diurnal if present
-  class(*), allocatable                        :: buff_ptr(:,:,:,:,:) !< pointer for buffer to write
+  class(*), allocatable, target                :: buff_ptr(:,:,:,:,:) !< pointer for buffer to write
+  class(*), pointer :: p1(:), p2(:,:), p3(:,:,:), p4(:,:,:,:) !< Sections of buff_ptr to write. They are passed
+      !! as pointers because nvfortran mangles a section of a CLASS(*) array passed directly to a CLASS(*) dummy:
+      !! with ':' the dummy gets lower bounds of 0, and with explicit bounds its data are not copied in.
 
   using_diurnal = .false.
   if( present(is_diurnal) ) using_diurnal = is_diurnal
@@ -598,21 +657,25 @@ subroutine write_buffer_wrapper_u(this, fms2io_fileobj, unlim_dim_level, is_diur
   case (0)
     call write_data(fms2io_fileobj, varname, buff_ptr(1,1,1,1,1), unlim_dim_level=unlim_dim_level)
   case (1)
-    call write_data(fms2io_fileobj, varname, buff_ptr(:,1,1,1,1), unlim_dim_level=unlim_dim_level)
+    p1 => buff_ptr(:,1,1,1,1)
+    call write_data(fms2io_fileobj, varname, p1, unlim_dim_level=unlim_dim_level)
   case (2)
-    call write_data(fms2io_fileobj, varname, buff_ptr(:,:,1,1,1), unlim_dim_level=unlim_dim_level)
+    p2 => buff_ptr(:,:,1,1,1)
+    call write_data(fms2io_fileobj, varname, p2, unlim_dim_level=unlim_dim_level)
   case (3)
-    call write_data(fms2io_fileobj, varname, buff_ptr(:,:,:,1,1), unlim_dim_level=unlim_dim_level)
+    p3 => buff_ptr(:,:,:,1,1)
+    call write_data(fms2io_fileobj, varname, p3, unlim_dim_level=unlim_dim_level)
   case (4)
-    call write_data(fms2io_fileobj, varname, buff_ptr(:,:,:,:,1), unlim_dim_level=unlim_dim_level)
+    p4 => buff_ptr(:,:,:,:,1)
+    call write_data(fms2io_fileobj, varname, p4, unlim_dim_level=unlim_dim_level)
   case (5)
-    call write_data(fms2io_fileobj, varname, buff_ptr(:,:,:,:,:), unlim_dim_level=unlim_dim_level)
+    call write_data(fms2io_fileobj, varname, buff_ptr, unlim_dim_level=unlim_dim_level)
   end select
 end subroutine write_buffer_wrapper_u
 
 !> @brief Does the time_none reduction method on the buffer object
 !! @return Error message if the math was not successful
-function do_time_none_wrapper(this, field_data, mask, is_masked, bounds_in, bounds_out, missing_value) &
+function do_time_none_wrapper(this, field_data, mask, is_masked, bounds_in, bounds_out, missing_value, on_device) &
   result(err_msg)
   class(fmsDiagOutputBuffer_type), intent(inout) :: this                !< buffer object to write
   class(*),                        intent(in)    :: field_data(:,:,:,:) !< Buffer data for current time
@@ -621,6 +684,8 @@ function do_time_none_wrapper(this, field_data, mask, is_masked, bounds_in, boun
   logical,                         intent(in)    :: mask(:,:,:,:)       !< Mask for the field
   logical,                         intent(in)    :: is_masked           !< .True. if the field has a mask
   real(kind=r8_kind),              intent(in)    :: missing_value       !< Missing_value for data points that are masked
+  logical, optional,               intent(in)    :: on_device           !< .True. if the data and the buffer are on
+                                                                        !! the OpenMP device, where the update is done
   character(len=50) :: err_msg
 
   !TODO This will be expanded for integers
@@ -629,7 +694,8 @@ function do_time_none_wrapper(this, field_data, mask, is_masked, bounds_in, boun
     type is (real(kind=r8_kind))
       select type (field_data)
       type is (real(kind=r8_kind))
-                call do_time_none(output_buffer, field_data, mask, is_masked, bounds_in, bounds_out, missing_value)
+                call do_time_none(output_buffer, field_data, mask, is_masked, bounds_in, bounds_out, missing_value, &
+                                  on_device)
       class default
         err_msg="do_time_none_wrapper::the output buffer and the buffer send in are not of the same type (r8_kind)"
       end select
@@ -637,7 +703,7 @@ function do_time_none_wrapper(this, field_data, mask, is_masked, bounds_in, boun
       select type (field_data)
       type is (real(kind=r4_kind))
         call do_time_none(output_buffer, field_data, mask, is_masked, bounds_in, bounds_out, &
-          real(missing_value, kind=r4_kind))
+          real(missing_value, kind=r4_kind), on_device)
       class default
         err_msg="do_time_none_wrapper::the output buffer and the buffer send in are not of the same type (r4_kind)"
       end select
@@ -646,7 +712,7 @@ end function do_time_none_wrapper
 
 !> @brief Does the time_min reduction method on the buffer object
 !! @return Error message if the math was not successful
-function do_time_min_wrapper(this, field_data, mask, is_masked, bounds_in, bounds_out, missing_value) &
+function do_time_min_wrapper(this, field_data, mask, is_masked, bounds_in, bounds_out, missing_value, on_device) &
   result(err_msg)
   class(fmsDiagOutputBuffer_type), intent(inout) :: this                !< buffer object to write
   class(*),                        intent(in)    :: field_data(:,:,:,:) !< Buffer data for current time
@@ -655,6 +721,8 @@ function do_time_min_wrapper(this, field_data, mask, is_masked, bounds_in, bound
   logical,                         intent(in)    :: mask(:,:,:,:)       !< Mask for the field
   logical,                         intent(in)    :: is_masked           !< .True. if the field has a mask
   real(kind=r8_kind),              intent(in)    :: missing_value       !< Missing_value for data points that are masked
+  logical, optional,               intent(in)    :: on_device           !< .True. if the data and the buffer are on
+                                                                        !! the OpenMP device, where the update is done
   character(len=50) :: err_msg
 
   !TODO This will be expanded for integers
@@ -663,7 +731,8 @@ function do_time_min_wrapper(this, field_data, mask, is_masked, bounds_in, bound
     type is (real(kind=r8_kind))
       select type (field_data)
       type is (real(kind=r8_kind))
-        call do_time_min(output_buffer, field_data, mask, is_masked, bounds_in, bounds_out, missing_value)
+        call do_time_min(output_buffer, field_data, mask, is_masked, bounds_in, bounds_out, missing_value, &
+                        on_device)
       class default
         err_msg="do_time_min_wrapper::the output buffer and the buffer send in are not of the same type (r8_kind)"
       end select
@@ -671,7 +740,7 @@ function do_time_min_wrapper(this, field_data, mask, is_masked, bounds_in, bound
       select type (field_data)
       type is (real(kind=r4_kind))
         call do_time_min(output_buffer, field_data, mask, is_masked, bounds_in, bounds_out, &
-          real(missing_value, kind=r4_kind))
+          real(missing_value, kind=r4_kind), on_device)
       class default
         err_msg="do_time_min_wrapper::the output buffer and the buffer send in are not of the same type (r4_kind)"
       end select
@@ -680,7 +749,7 @@ end function do_time_min_wrapper
 
 !> @brief Does the time_min reduction method on the buffer object
 !! @return Error message if the math was not successful
-function do_time_max_wrapper(this, field_data, mask, is_masked, bounds_in, bounds_out, missing_value) &
+function do_time_max_wrapper(this, field_data, mask, is_masked, bounds_in, bounds_out, missing_value, on_device) &
   result(err_msg)
   class(fmsDiagOutputBuffer_type), intent(inout) :: this                !< buffer object to write
   class(*),                        intent(in)    :: field_data(:,:,:,:) !< Buffer data for current time
@@ -689,6 +758,8 @@ function do_time_max_wrapper(this, field_data, mask, is_masked, bounds_in, bound
   logical,                         intent(in)    :: mask(:,:,:,:)       !< Mask for the field
   logical,                         intent(in)    :: is_masked           !< .True. if the field has a mask
   real(kind=r8_kind),              intent(in)    :: missing_value       !< Missing_value for data points that are masked
+  logical, optional,               intent(in)    :: on_device           !< .True. if the data and the buffer are on
+                                                                        !! the OpenMP device, where the update is done
   character(len=50) :: err_msg
 
   !TODO This will be expanded for integers
@@ -697,7 +768,8 @@ function do_time_max_wrapper(this, field_data, mask, is_masked, bounds_in, bound
     type is (real(kind=r8_kind))
       select type (field_data)
       type is (real(kind=r8_kind))
-        call do_time_max(output_buffer, field_data, mask, is_masked, bounds_in, bounds_out, missing_value)
+        call do_time_max(output_buffer, field_data, mask, is_masked, bounds_in, bounds_out, missing_value, &
+                        on_device)
       class default
         err_msg="do_time_max_wrapper::the output buffer and the buffer send in are not of the same type (r8_kind)"
       end select
@@ -705,7 +777,7 @@ function do_time_max_wrapper(this, field_data, mask, is_masked, bounds_in, bound
       select type (field_data)
       type is (real(kind=r4_kind))
         call do_time_max(output_buffer, field_data, mask, is_masked, bounds_in, bounds_out, &
-          real(missing_value, kind=r4_kind))
+          real(missing_value, kind=r4_kind), on_device)
       class default
         err_msg="do_time_max_wrapper::the output buffer and the buffer send in are not of the same type (r4_kind)"
       end select
@@ -715,7 +787,7 @@ end function do_time_max_wrapper
 !> @brief Does the time_sum reduction method on the buffer object
 !! @return Error message if the math was not successful
 function do_time_sum_wrapper(this, field_data, mask, is_masked, mask_variant, bounds_in, bounds_out, missing_value, &
-                             has_missing_value, pow_value, weight) &
+                             has_missing_value, pow_value, weight, on_device) &
   result(err_msg)
   class(fmsDiagOutputBuffer_type), intent(inout) :: this                !< buffer object to write
   class(*),                        intent(in)    :: field_data(:,:,:,:) !< Buffer data for current time
@@ -731,8 +803,15 @@ function do_time_sum_wrapper(this, field_data, mask, is_masked, mask_variant, bo
                                                                         !! before adding to buffer should only be
                                                                         !! present if using pow reduction method
   real(kind=r8_kind), optional,    intent(in)    :: weight              !< The weight to use when suming
+  logical, optional,               intent(in)    :: on_device           !< .True. if the data and the buffer are on
+                                                                        !! the OpenMP device, where the update is done
   character(len=150) :: err_msg
 
+  logical :: dev         !< .True. if the update is done on the device
+
+  dev = .false.
+  if (present(on_device)) dev = on_device
+  !< Unmasked data must not hold the missing value. The ANY() of the check is a reduction that can run on the device.
   !TODO This will be expanded for integers
   err_msg = ""
   select type (output_buffer => this%buffer)
@@ -740,12 +819,12 @@ function do_time_sum_wrapper(this, field_data, mask, is_masked, mask_variant, bo
       select type (field_data)
       type is (real(kind=r8_kind))
         if (.not. is_masked) then
-          if (any(field_data .eq. missing_value)) &
+          if (has_missing_r8(field_data, missing_value, dev)) &
             err_msg = "You cannot pass data with missing values without masking them!"
         endif
         call do_time_sum_update(output_buffer, this%weight_sum, field_data, mask, is_masked, mask_variant, &
                                 bounds_in, bounds_out, missing_value, this%diurnal_section, &
-                                pow=pow_value, weight=weight)
+                                pow=pow_value, weight=weight, on_device=on_device)
       class default
         err_msg="do_time_sum_wrapper::the output buffer and the buffer send in are not of the same type (r8_kind)"
       end select
@@ -753,12 +832,12 @@ function do_time_sum_wrapper(this, field_data, mask, is_masked, mask_variant, bo
       select type (field_data)
       type is (real(kind=r4_kind))
         if (.not. is_masked) then
-          if (any(field_data .eq. missing_value)) &
+          if (has_missing_r4(field_data, missing_value, dev)) &
             err_msg = "You cannot pass data with missing values without masking them!"
         endif
         call do_time_sum_update(output_buffer, this%weight_sum, field_data, mask, is_masked, mask_variant, &
                                 bounds_in, bounds_out, real(missing_value, kind=r4_kind), &
-                                this%diurnal_section, pow=pow_value, weight=weight)
+                                this%diurnal_section, pow=pow_value, weight=weight, on_device=on_device)
       class default
         err_msg="do_time_sum_wrapper::the output buffer and the buffer send in are not of the same type (r4_kind)"
       end select
@@ -766,6 +845,55 @@ function do_time_sum_wrapper(this, field_data, mask, is_masked, mask_variant, bo
       err_msg="do_time_sum_wrapper::the output buffer is not a valid type, must be real(r8_kind) or real(r4_kind)"
   end select
 end function do_time_sum_wrapper
+
+!> @brief Checks if r8 data hold the missing value. Typed routines are used because nvfortran does not run a
+!! reduction in a target region correctly on the host through a narrowed polymorphic selector.
+!! @return .True. if the data hold the missing value
+function has_missing_r8(field_data, missing_value, on_device) &
+  result(found)
+  real(kind=r8_kind), intent(in) :: field_data(:,:,:,:) !< Data to check
+  real(kind=r8_kind), intent(in) :: missing_value       !< Missing_value of the field
+  logical,            intent(in) :: on_device           !< .True. if the data are on the OpenMP device
+  logical :: found
+
+  integer :: i, j, k, l !< For looping
+
+  found = .false.
+  if (on_device) then
+    !$omp target teams loop collapse(4) reduction(.or.:found) map(tofrom: found)
+    do l = 1, size(field_data,4) ; do k = 1, size(field_data,3) ; do j = 1, size(field_data,2)
+      do i = 1, size(field_data,1)
+        if (field_data(i,j,k,l) .eq. missing_value) found = .true.
+      enddo
+    enddo ; enddo ; enddo
+  else
+    found = any(field_data .eq. missing_value)
+  endif
+end function has_missing_r8
+
+!> @brief Checks if r4 data hold the missing value
+!! @return .True. if the data hold the missing value
+function has_missing_r4(field_data, missing_value, on_device) &
+  result(found)
+  real(kind=r4_kind), intent(in) :: field_data(:,:,:,:) !< Data to check
+  real(kind=r8_kind), intent(in) :: missing_value       !< Missing_value of the field
+  logical,            intent(in) :: on_device           !< .True. if the data are on the OpenMP device
+  logical :: found
+
+  integer :: i, j, k, l !< For looping
+
+  found = .false.
+  if (on_device) then
+    !$omp target teams loop collapse(4) reduction(.or.:found) map(tofrom: found)
+    do l = 1, size(field_data,4) ; do k = 1, size(field_data,3) ; do j = 1, size(field_data,2)
+      do i = 1, size(field_data,1)
+        if (field_data(i,j,k,l) .eq. missing_value) found = .true.
+      enddo
+    enddo ; enddo ; enddo
+  else
+    found = any(field_data .eq. missing_value)
+  endif
+end function has_missing_r4
 
 !> Finishes calculations for any reductions that use an average (avg, rms, pow)
 !! TODO add mask and any other needed args for adjustment, and pass in the adjusted mask
@@ -791,6 +919,8 @@ function diag_reduction_done_wrapper(this, reduction_method, missing_value, has_
                             mask_variant, this%diurnal_sample_size)
   end select
   this%weight_sum = 0.0_r8_kind
+  !< The weights of a mask_variant buffer on the device are reset there
+  if (this%on_device .and. this%mask_variant) call weight_update_device(this%weight_sum)
 
 end function
 
@@ -926,5 +1056,123 @@ subroutine set_send_data_called(this)
 
   this%send_data_called = .true.
 end subroutine set_send_data_called
+!> @brief Maps the buffer to the OpenMP device at the field's first post from the device. From then on the device
+!! copy holds the latest values, and the field must be posted from the device.
+subroutine map_to_device(this)
+  class(fmsDiagOutputBuffer_type), intent(inout) :: this !< Buffer object
+
+  if (this%on_device) return
+  select type (buff => this%buffer)
+  type is (real(kind=r8_kind))
+    call buffer_enter_device_r8(buff)
+  type is (real(kind=r4_kind))
+    call buffer_enter_device_r4(buff)
+  class default
+    call mpp_error(FATAL, "map_to_device: the buffer of "//this%get_buffer_name()//&
+                          " must be real(r4_kind) or real(r8_kind)")
+  end select
+  !< The weights are an array that the device updates only if the mask changes over time; the other weights are
+  !! updated on the host
+  if (this%mask_variant) call weight_enter_device(this%weight_sum)
+  this%on_device = .true.
+  this%host_current = .true.
+end subroutine map_to_device
+
+!> @brief Brings the host copy of a buffer that lives on the device up to date, before the buffer is finished and
+!! written.
+subroutine device_to_host(this)
+  class(fmsDiagOutputBuffer_type), intent(inout) :: this !< Buffer object
+
+  if (.not. this%on_device) return
+  if (this%host_current) return
+  select type (buff => this%buffer)
+  type is (real(kind=r8_kind))
+    call buffer_update_host_r8(buff)
+  type is (real(kind=r4_kind))
+    call buffer_update_host_r4(buff)
+  end select
+  if (this%mask_variant) call weight_update_host(this%weight_sum)
+  this%host_current = .true.
+end subroutine device_to_host
+
+!> @brief Deletes the device copy of the buffer at the end of the run.
+subroutine delete_device(this)
+  class(fmsDiagOutputBuffer_type), intent(inout) :: this !< Buffer object
+
+  if (.not. this%on_device) return
+  select type (buff => this%buffer)
+  type is (real(kind=r8_kind))
+    call buffer_delete_device_r8(buff)
+  type is (real(kind=r4_kind))
+    call buffer_delete_device_r4(buff)
+  end select
+  if (this%mask_variant) call weight_delete_device(this%weight_sum)
+  this%on_device = .false.
+  this%host_current = .true.
+end subroutine delete_device
+
+!> @brief Maps a real(r8_kind) buffer to the device (a plain dummy keeps derived-type components out of the map
+!! clauses).
+subroutine buffer_enter_device_r8(buff)
+  real(kind=r8_kind), intent(inout) :: buff(:,:,:,:,:) !< The buffer
+  !$omp target enter data map(to: buff)
+end subroutine buffer_enter_device_r8
+
+!> @brief Copies a real(r8_kind) buffer back from the device.
+subroutine buffer_update_host_r8(buff)
+  real(kind=r8_kind), intent(inout) :: buff(:,:,:,:,:) !< The buffer
+  !$omp target update from(buff)
+end subroutine buffer_update_host_r8
+
+!> @brief Deletes the device copy of a real(r8_kind) buffer.
+subroutine buffer_delete_device_r8(buff)
+  real(kind=r8_kind), intent(inout) :: buff(:,:,:,:,:) !< The buffer
+  !$omp target exit data map(delete: buff)
+end subroutine buffer_delete_device_r8
+
+!> @brief Maps a real(r4_kind) buffer to the device (a plain dummy keeps derived-type components out of the map
+!! clauses).
+subroutine buffer_enter_device_r4(buff)
+  real(kind=r4_kind), intent(inout) :: buff(:,:,:,:,:) !< The buffer
+  !$omp target enter data map(to: buff)
+end subroutine buffer_enter_device_r4
+
+!> @brief Copies a real(r4_kind) buffer back from the device.
+subroutine buffer_update_host_r4(buff)
+  real(kind=r4_kind), intent(inout) :: buff(:,:,:,:,:) !< The buffer
+  !$omp target update from(buff)
+end subroutine buffer_update_host_r4
+
+!> @brief Deletes the device copy of a real(r4_kind) buffer.
+subroutine buffer_delete_device_r4(buff)
+  real(kind=r4_kind), intent(inout) :: buff(:,:,:,:,:) !< The buffer
+  !$omp target exit data map(delete: buff)
+end subroutine buffer_delete_device_r4
+
+!> @brief Maps the weights of a buffer with a mask that changes over time to the device (a plain dummy keeps
+!! derived-type components out of the map clauses).
+subroutine weight_enter_device(weight_sum)
+  real(kind=r8_kind), intent(inout) :: weight_sum(:,:,:,:) !< The weights
+  !$omp target enter data map(to: weight_sum)
+end subroutine weight_enter_device
+
+!> @brief Copies the weights of a buffer back from the device.
+subroutine weight_update_host(weight_sum)
+  real(kind=r8_kind), intent(inout) :: weight_sum(:,:,:,:) !< The weights
+  !$omp target update from(weight_sum)
+end subroutine weight_update_host
+
+!> @brief Copies the weights of a buffer to the device.
+subroutine weight_update_device(weight_sum)
+  real(kind=r8_kind), intent(inout) :: weight_sum(:,:,:,:) !< The weights
+  !$omp target update to(weight_sum)
+end subroutine weight_update_device
+
+!> @brief Deletes the device copy of the weights of a buffer.
+subroutine weight_delete_device(weight_sum)
+  real(kind=r8_kind), intent(inout) :: weight_sum(:,:,:,:) !< The weights
+  !$omp target exit data map(delete: weight_sum)
+end subroutine weight_delete_device
+
 #endif
 end module fms_diag_output_buffer_mod

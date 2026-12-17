@@ -38,6 +38,7 @@
                                               !! before completion for testing purposes
   character(len=*), optional, intent(in) :: alt_input_nml_path !< Input path for namelist
   integer                       :: i, iunit
+  !$ integer                     :: ndev !< Number of devices visible to this rank
   logical                       :: opened, existed
   integer                       :: io_status
   integer                       :: t_level
@@ -66,8 +67,12 @@
   ! because we use both do-concurrent and openmp
   ! if you remove either, the code will run multiple
   ! ranks on a _single_ GPU. Be careful out there!
-  !$ call omp_set_default_device(pe)
-  !$acc set device_num(pe)
+  ! The device number wraps around the number of devices, so that with fewer devices than ranks (for example
+  ! several ranks sharing one GPU) every rank still selects a device that exists. A device number that does not
+  ! exist makes the OpenMP target regions of that rank run on the host.
+  !$ ndev = max(omp_get_num_devices(), 1)
+  !$ call omp_set_default_device(mod(pe, ndev))
+  !$acc set device_num(mod(pe, ndev))
 
   module_is_initialized = .TRUE.
   if (present(test_level)) then

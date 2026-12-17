@@ -56,7 +56,8 @@ public :: diag_yaml
 public :: diag_yaml_object_init, diag_yaml_object_end
 public :: diagYamlObject_type, get_diag_yaml_obj, subRegion_type
 public :: diagYamlFiles_type, diagYamlFilesVar_type
-public :: get_num_unique_fields, find_diag_field, get_diag_fields_entries, get_diag_files_id
+public :: get_num_unique_fields, find_diag_field, get_diag_fields_entries, get_diag_files_id, &
+          copy_diag_fields_entries
 public :: get_diag_field_ids
 public :: dump_diag_yaml_obj
 public :: fms_diag_yaml_out
@@ -270,6 +271,7 @@ type diagYamlObject_type
   procedure :: get_basedate     !< Returns the basedate array
   procedure :: get_diag_files   !< Returns the diag_files array
   procedure :: get_diag_fields  !< Returns the diag_field array
+  procedure :: copy_diag_fields !< Copies the diag_field array into an array of the caller
   procedure :: get_diag_field_from_id
 
   procedure :: has_diag_title
@@ -365,6 +367,21 @@ result(diag_fields)
 
   diag_fields = this%diag_fields
 end function get_diag_fields
+
+!> @brief Copies the diag_fields of a diag_yaml type into an array that the caller gives. An assignment of the
+!! array that get_diag_fields returns leaves nvfortran with copies of the allocatable components that point to
+!! memory it has freed.
+subroutine copy_diag_fields(this, diag_fields)
+  class (diagYamlObject_type), intent(in)                              :: this        !< The diag_yaml
+  type(diagYamlFilesVar_type), allocatable, dimension (:), intent(out) :: diag_fields !< Diag fields info
+
+  integer :: i !< For do loops
+
+  allocate(diag_fields(size(this%diag_fields)))
+  do i = 1, size(this%diag_fields)
+    call copy_diag_yaml_var(diag_fields(i), this%diag_fields(i))
+  enddo
+end subroutine copy_diag_fields
 
 !> @brief Uses the yaml_parser_mod to read in the diag_table and fill in the
 !! diag_yaml object
@@ -853,6 +870,11 @@ subroutine get_sub_region(diag_yaml_id, sub_region_id, sub_region, grid_type, fn
   character(len=*),    intent(in)    :: grid_type          !< The grid_type as it is read from the file
   character(len=*),    intent(in)    :: fname              !< filename of the subregion (for error messages)
 
+  integer               :: i               !< For do loops
+  character(len=7)      :: corner_name     !< Name of the corner key in the yaml
+  real(kind=r4_kind)    :: corner_r4(2)    !< A latlon corner
+  integer(kind=i4_kind) :: corner_i4(2)    !< An index corner
+
   select case (trim(grid_type))
   case ("latlon")
     sub_region%grid_type = latlon_gridtype
@@ -871,10 +893,19 @@ subroutine get_sub_region(diag_yaml_id, sub_region_id, sub_region, grid_type, fn
     &Check your entry for file:"//trim(fname))
   end select
 
-  call get_value_from_key(diag_yaml_id, sub_region_id, "corner1", sub_region%corners(1,:))
-  call get_value_from_key(diag_yaml_id, sub_region_id, "corner2", sub_region%corners(2,:))
-  call get_value_from_key(diag_yaml_id, sub_region_id, "corner3", sub_region%corners(3,:))
-  call get_value_from_key(diag_yaml_id, sub_region_id, "corner4", sub_region%corners(4,:))
+  !< Each corner is read into a typed local and then copied, because nvfortran does not pass a section of a
+  !! polymorphic array correctly to a class(*) dummy
+  do i = 1, 4
+    write(corner_name, '(a,i1)') "corner", i
+    select type (corners => sub_region%corners)
+    type is (real(kind=r4_kind))
+      call get_value_from_key(diag_yaml_id, sub_region_id, trim(corner_name), corner_r4)
+      corners(i,:) = corner_r4
+    type is (integer(kind=i4_kind))
+      call get_value_from_key(diag_yaml_id, sub_region_id, trim(corner_name), corner_i4)
+      corners(i,:) = corner_i4
+    end select
+  enddo
 
 end subroutine get_sub_region
 
@@ -1528,7 +1559,7 @@ pure logical function has_var_outname (this)
       has_var_outname = .false.
     endif
   else
-    has_var_outname = .true.
+    has_var_outname = .false.
   endif
 end function has_var_outname
 !> @brief Checks if diag_file_obj%var_longname is allocated
@@ -1633,9 +1664,19 @@ end function find_diag_field
 !! @return Array of diag_fields
 function get_diag_fields_entries(indices) &
   result(diag_field)
-
   integer, intent(in) :: indices(:) !< Indices of the field in the sorted variable_list array
   type(diagYamlFilesVar_type), dimension (:), allocatable :: diag_field
+
+  call copy_diag_fields_entries(indices, diag_field)
+
+end function get_diag_fields_entries
+
+!> @brief Copies the yaml entries of a field into an array that the caller gives. An assignment of the array
+!! that get_diag_fields_entries returns leaves nvfortran with copies of the allocatable components that point to
+!! memory it has freed, so the field objects use this.
+subroutine copy_diag_fields_entries(indices, diag_field)
+  integer, intent(in) :: indices(:) !< Indices of the field in the sorted variable_list array
+  type(diagYamlFilesVar_type), dimension (:), allocatable, intent(out) :: diag_field !< The yaml entries
 
   integer :: i !< For do loops
   integer :: field_id !< Indices of the field in the diag_yaml array
@@ -1644,10 +1685,67 @@ function get_diag_fields_entries(indices) &
 
   do i = 1, size(indices)
     field_id = variable_list%diag_field_indices(indices(i))
-    diag_field(i) = diag_yaml%diag_fields(field_id)
+    call copy_diag_yaml_var(diag_field(i), diag_yaml%diag_fields(field_id))
   end do
 
-end function get_diag_fields_entries
+end subroutine copy_diag_fields_entries
+
+!> @brief Copies a variable of the diag_table yaml component by component. The intrinsic assignment of the type
+!! does not copy its allocatable character components and scalars correctly with nvfortran.
+subroutine copy_diag_yaml_var(dst, src)
+  type(diagYamlFilesVar_type), intent(inout) :: dst !< The copy
+  type(diagYamlFilesVar_type), intent(in)    :: src !< The variable to copy
+
+  if (allocated(src%var_fname)) then
+    allocate(character(len=len(src%var_fname)) :: dst%var_fname)
+    dst%var_fname = src%var_fname
+  endif
+  if (allocated(src%var_varname)) then
+    allocate(character(len=len(src%var_varname)) :: dst%var_varname)
+    dst%var_varname = src%var_varname
+  endif
+  if (allocated(src%var_reduction)) then
+    allocate(dst%var_reduction)
+    dst%var_reduction = src%var_reduction
+  endif
+  if (allocated(src%var_module)) then
+    allocate(character(len=len(src%var_module)) :: dst%var_module)
+    dst%var_module = src%var_module
+  endif
+  if (allocated(src%var_kind)) then
+    allocate(dst%var_kind)
+    dst%var_kind = src%var_kind
+  endif
+  if (allocated(src%var_outname)) then
+    allocate(character(len=len(src%var_outname)) :: dst%var_outname)
+    dst%var_outname = src%var_outname
+  endif
+  if (allocated(src%var_longname)) then
+    allocate(character(len=len(src%var_longname)) :: dst%var_longname)
+    dst%var_longname = src%var_longname
+  endif
+  if (allocated(src%var_units)) then
+    allocate(character(len=len(src%var_units)) :: dst%var_units)
+    dst%var_units = src%var_units
+  endif
+  if (allocated(src%standard_name)) then
+    allocate(character(len=len(src%standard_name)) :: dst%standard_name)
+    dst%standard_name = src%standard_name
+  endif
+  dst%var_zbounds = src%var_zbounds
+  dst%n_diurnal = src%n_diurnal
+  dst%pow_value = src%pow_value
+  dst%chunksizes = src%chunksizes
+  dst%var_file_is_subregional = src%var_file_is_subregional
+  if (allocated(src%var_attributes)) then
+    allocate(dst%var_attributes(size(src%var_attributes,1), size(src%var_attributes,2)))
+    dst%var_attributes = src%var_attributes
+  endif
+  if (allocated(src%var_axes_names)) then
+    allocate(character(len=len(src%var_axes_names)) :: dst%var_axes_names)
+    dst%var_axes_names = src%var_axes_names
+  endif
+end subroutine copy_diag_yaml_var
 
 !> @brief Gets field indices corresponding to the indices (input argument) in the sorted variable_list
 !! @return Copy of array of field indices
@@ -1722,9 +1820,8 @@ subroutine dump_diag_yaml_obj( filename )
     if( diag_yaml%has_diag_title())    write(unit_num, *) 'Title:', diag_yaml%diag_title
     if( diag_yaml%has_diag_basedate()) write(unit_num, *) 'basedate array:', diag_yaml%diag_basedate
     write(unit_num, *) 'FILES'
-    allocate(fields(SIZE(diag_yaml%get_diag_fields())))
     files => diag_yaml%diag_files
-    fields = diag_yaml%get_diag_fields()
+    call diag_yaml%copy_diag_fields(fields)
     do i=1, SIZE(files)
       write(unit_num, *) 'File: ', files(i)%get_file_fname()
       if(files(i)%has_file_frequnit()) write(unit_num, *) 'file_frequnit:', files(i)%get_file_frequnit()
@@ -1788,6 +1885,10 @@ subroutine fms_diag_yaml_out(ntimes, ntiles, ndistributedfiles)
   integer, allocatable :: tier3each(:) !< tier 3 list sizes corresponding to where they are in the second tier
   integer, dimension(basedate_size) :: basedate_loc !< local copy of basedate to loop through
   integer :: varnum_i, key3_i, gm
+  real(kind=r8_kind) :: corners_r8(4,2)    !< The corners of a sub region, if r8
+  real(kind=r4_kind) :: corners_r4(4,2)    !< The corners of a sub region, if r4
+  integer(kind=i4_kind) :: corners_i4(4,2) !< The corners of a sub region, if i4
+  integer(kind=i8_kind) :: corners_i8(4,2) !< The corners of a sub region, if i8
   character(len=32), allocatable :: st_vals(:) !< start times for gcc bug
   character(len=FMS_FILE_LEN) :: filename !< Name of the diag manifest file
                                 !! When there are more than 1 ensemble the filename is
@@ -2016,56 +2117,60 @@ subroutine fms_diag_yaml_out(ntimes, ntiles, ndistributedfiles)
       if( allocated(fileptr%file_sub_region%corners)) then
         select type (corners => fileptr%file_sub_region%corners)
         type is (real(r8_kind))
-          tmpstr1 = ''; tmpstr1 = string(corners(1,1))
-          tmpstr2 = ''; tmpstr2 = string(corners(1,2))
+          corners_r8 = corners
+          tmpstr1 = ''; tmpstr1 = string(corners_r8(1,1))
+          tmpstr2 = ''; tmpstr2 = string(corners_r8(1,2))
           call fms_f2c_string(vals3(key3_i)%val3, trim(tmpstr1)//' '//trim(tmpstr2))
-          tmpstr1 = ''; tmpstr1 = string(corners(2,1))
-          tmpstr2 = ''; tmpstr2 = string(corners(2,2))
+          tmpstr1 = ''; tmpstr1 = string(corners_r8(2,1))
+          tmpstr2 = ''; tmpstr2 = string(corners_r8(2,2))
           call fms_f2c_string(vals3(key3_i)%val4, trim(tmpstr1)//' '//trim(tmpstr2))
-          tmpstr1 = ''; tmpstr1 = string(corners(3,1))
-          tmpstr2 = ''; tmpstr2 = string(corners(3,2))
+          tmpstr1 = ''; tmpstr1 = string(corners_r8(3,1))
+          tmpstr2 = ''; tmpstr2 = string(corners_r8(3,2))
           call fms_f2c_string(vals3(key3_i)%val5, trim(tmpstr1)//' '//trim(tmpstr2))
-          tmpstr1 = ''; tmpstr1 = string(corners(4,1))
-          tmpstr2 = ''; tmpstr2 = string(corners(4,2))
+          tmpstr1 = ''; tmpstr1 = string(corners_r8(4,1))
+          tmpstr2 = ''; tmpstr2 = string(corners_r8(4,2))
           call fms_f2c_string(vals3(key3_i)%val6, trim(tmpstr1)//' '//trim(tmpstr2))
         type is (real(r4_kind))
-          tmpstr1 = ''; tmpstr1 = string(corners(1,1))
-          tmpstr2 = ''; tmpstr2 = string(corners(1,2))
+          corners_r4 = corners
+          tmpstr1 = ''; tmpstr1 = string(corners_r4(1,1))
+          tmpstr2 = ''; tmpstr2 = string(corners_r4(1,2))
           call fms_f2c_string(vals3(key3_i)%val3, trim(tmpstr1)//' '//trim(tmpstr2))
-          tmpstr1 = ''; tmpstr1 = string(corners(2,1))
-          tmpstr2 = ''; tmpstr2 = string(corners(2,2))
+          tmpstr1 = ''; tmpstr1 = string(corners_r4(2,1))
+          tmpstr2 = ''; tmpstr2 = string(corners_r4(2,2))
           call fms_f2c_string(vals3(key3_i)%val4, trim(tmpstr1)//' '//trim(tmpstr2))
-          tmpstr1 = ''; tmpstr1 = string(corners(3,1))
-          tmpstr2 = ''; tmpstr2 = string(corners(3,2))
+          tmpstr1 = ''; tmpstr1 = string(corners_r4(3,1))
+          tmpstr2 = ''; tmpstr2 = string(corners_r4(3,2))
           call fms_f2c_string(vals3(key3_i)%val5, trim(tmpstr1)//' '//trim(tmpstr2))
-          tmpstr1 = ''; tmpstr1 = string(corners(4,1))
-          tmpstr2 = ''; tmpstr2 = string(corners(4,2))
+          tmpstr1 = ''; tmpstr1 = string(corners_r4(4,1))
+          tmpstr2 = ''; tmpstr2 = string(corners_r4(4,2))
           call fms_f2c_string(vals3(key3_i)%val6, trim(tmpstr1)//' '//trim(tmpstr2))
         type is (integer(i4_kind))
-          tmpstr1 = ''; tmpstr1 = string(corners(1,1))
-          tmpstr2 = ''; tmpstr2 = string(corners(1,2))
+          corners_i4 = corners
+          tmpstr1 = ''; tmpstr1 = string(corners_i4(1,1))
+          tmpstr2 = ''; tmpstr2 = string(corners_i4(1,2))
           call fms_f2c_string(vals3(key3_i)%val3, trim(tmpstr1)//' '//trim(tmpstr2))
-          tmpstr1 = ''; tmpstr1 = string(corners(2,1))
-          tmpstr2 = ''; tmpstr2 = string(corners(2,2))
+          tmpstr1 = ''; tmpstr1 = string(corners_i4(2,1))
+          tmpstr2 = ''; tmpstr2 = string(corners_i4(2,2))
           call fms_f2c_string(vals3(key3_i)%val4, trim(tmpstr1)//' '//trim(tmpstr2))
-          tmpstr1 = ''; tmpstr1 = string(corners(3,1))
-          tmpstr2 = ''; tmpstr2 = string(corners(3,2))
+          tmpstr1 = ''; tmpstr1 = string(corners_i4(3,1))
+          tmpstr2 = ''; tmpstr2 = string(corners_i4(3,2))
           call fms_f2c_string(vals3(key3_i)%val5, trim(tmpstr1)//' '//trim(tmpstr2))
-          tmpstr1 = ''; tmpstr1 = string(corners(4,1))
-          tmpstr2 = ''; tmpstr2 = string(corners(4,2))
+          tmpstr1 = ''; tmpstr1 = string(corners_i4(4,1))
+          tmpstr2 = ''; tmpstr2 = string(corners_i4(4,2))
           call fms_f2c_string(vals3(key3_i)%val6, trim(tmpstr1)//' '//trim(tmpstr2))
         type is (integer(i8_kind))
-          tmpstr1 = ''; tmpstr1 = string(corners(1,1))
-          tmpstr2 = ''; tmpstr2 = string(corners(1,2))
+          corners_i8 = corners
+          tmpstr1 = ''; tmpstr1 = string(corners_i8(1,1))
+          tmpstr2 = ''; tmpstr2 = string(corners_i8(1,2))
           call fms_f2c_string(vals3(key3_i)%val3, trim(tmpstr1)//' '//trim(tmpstr2))
-          tmpstr1 = ''; tmpstr1 = string(corners(2,1))
-          tmpstr2 = ''; tmpstr2 = string(corners(2,2))
+          tmpstr1 = ''; tmpstr1 = string(corners_i8(2,1))
+          tmpstr2 = ''; tmpstr2 = string(corners_i8(2,2))
           call fms_f2c_string(vals3(key3_i)%val4, trim(tmpstr1)//' '//trim(tmpstr2))
-          tmpstr1 = ''; tmpstr1 = string(corners(3,1))
-          tmpstr2 = ''; tmpstr2 = string(corners(3,2))
+          tmpstr1 = ''; tmpstr1 = string(corners_i8(3,1))
+          tmpstr2 = ''; tmpstr2 = string(corners_i8(3,2))
           call fms_f2c_string(vals3(key3_i)%val5, trim(tmpstr1)//' '//trim(tmpstr2))
-          tmpstr1 = ''; tmpstr1 = string(corners(4,1))
-          tmpstr2 = ''; tmpstr2 = string(corners(4,2))
+          tmpstr1 = ''; tmpstr1 = string(corners_i8(4,1))
+          tmpstr2 = ''; tmpstr2 = string(corners_i8(4,2))
           call fms_f2c_string(vals3(key3_i)%val6, trim(tmpstr1)//' '//trim(tmpstr2))
         end select
       endif

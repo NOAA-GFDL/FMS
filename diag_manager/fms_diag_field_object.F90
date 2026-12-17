@@ -33,7 +33,7 @@ use diag_data_mod,  only: diag_null, diag_not_found, diag_not_registered, diag_r
                          &time_none, time_diurnal, time_power, time_rms, time_sum, MAX_DIMENSIONS
 use fms_string_utils_mod, only: int2str=>string
 use mpp_mod, only: fatal, note, warning, mpp_error, mpp_pe, mpp_root_pe
-use fms_diag_yaml_mod, only:  diagYamlFilesVar_type, get_diag_fields_entries, get_diag_files_id, &
+use fms_diag_yaml_mod, only:  diagYamlFilesVar_type, copy_diag_fields_entries, get_diag_files_id, &
   & find_diag_field, get_num_unique_fields, diag_yaml
 use fms_diag_axis_object_mod, only: diagDomain_t, get_domain_and_domain_type, fmsDiagAxis_type, &
   & fmsDiagAxisContainer_type, fmsDiagFullAxis_Type, find_z_sub_axis_name
@@ -288,7 +288,7 @@ subroutine fms_register_diag_field_obj &
   this%modname = trim(modname)
 
 !> Add the yaml info to the diag_object
-  this%diag_field = get_diag_fields_entries(diag_field_indices)
+  call copy_diag_fields_entries(diag_field_indices, this%diag_field)
 
   if (present(static)) then
     this%static = static
