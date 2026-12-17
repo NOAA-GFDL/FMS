@@ -93,11 +93,11 @@ test_diag_on_device
 _EOF
 
 # Sums, rms, powers and diurnal means of all kinds of fields (the diurnal ones have 4 samples a day). l3 has
-# values equal to the missing value under its mask, whose cube does not fit the r4 output.
+# values equal to the missing value under its mask, whose square (rms) and cube (pow3) do not fit in a default r4 real.
 # The output names of these fields are longer than their names (t3_out): init_output_field reads the last 3
 # characters of the output name of a field with a "sum" method, out of bounds if it has less than 3.
 all_fields="t3 u3 t2 u2 f4 h3 h2 l3 l2"
-for spec in dev_sum:sum:"$all_fields" dev_rms:rms:"$all_fields" dev_pow:pow3:"t3 u3 t2 u2 f4 h3 h2 l2" \
+for spec in dev_sum:sum:"$all_fields" dev_rms:rms:"t3 u3 t2 u2 f4 h3 h2 l2" dev_pow:pow3:"t3 u3 t2 u2 f4 h3 h2 l2" \
             dev_diur:diurnal4:"$all_fields"; do
   file=${spec%%:*} ; rest=${spec#*:} ; method=${rest%%:*} ; fields=${rest#*:}
   for f in $fields; do
@@ -116,7 +116,7 @@ for spec in dev_mean:.true. dev_inst:.false. dev_max:'"max"' dev_min:'"min"' dev
 done
 
 # Regional output (reg: a region on every PE; rz: a region and some levels, which not all PEs are in; zb: some levels
-# only, the reduced k range) for every time method. l3 is not raised to a power, as its values are too large.
+# only, the reduced k range) for every time method. l3 is not squared or raised to a power, as its values are too large.
 for reg in "reg:5 25 5 20 -1 -1:t3 u3 f4 h3 l3 w3 t2 u2 h2 l2 w2" "rz:10 30 3 12 2 3:t3 u3 f4 h3 l3 w3" \
            "zb:-1 -1 -1 -1 1 2:t3 u3 f4 h3 l3 w3 v3"; do
   name=${reg%%:*} ; rest=${reg#*:} ; region=${rest%%:*} ; fields=${rest#*:}
@@ -125,7 +125,7 @@ for reg in "reg:5 25 5 20 -1 -1:t3 u3 f4 h3 l3 w3 t2 u2 h2 l2 w2" "rz:10 30 3 12
     if test $kind = diur ; then echo "\"$file\", 1, \"days\", 1, \"hours\", \"time\"" >> diag_table
     else echo "\"$file\", 6, \"hours\", 1, \"hours\", \"time\"" >> diag_table ; fi
     for f in $fields; do
-      if test $kind = pow && test $f = l3 ; then continue ; fi
+      if test $f = l3 && { test $kind = pow || test $kind = rms ; } ; then continue ; fi
       echo "\"test_mod\", \"$f\", \"${f}_out\", \"$file\", \"all\", $method, \"$region\", 2" >> diag_table
     done
   done
@@ -220,7 +220,11 @@ neg_case () {
     if test $mode = device ; then dev=.true. ; else dev=.false. ; fi
     printf "&test_diag_on_device_nml\n on_device = $dev\n $2\n/\n&diag_manager_nml\n $3\n/\n" > $d/input.nml
   done
-  (cd neg_$1_host && mpirun -n 1 ../../test_diag_on_device > out.txt 2>&1) || return 1
+  if ! (cd neg_$1_host && mpirun -n 1 ../../test_diag_on_device > out.txt 2>&1) ; then
+    echo "neg_case $1: the run from the host failed:" >&2
+    tail -n 40 neg_$1_host/out.txt >&2
+    return 1
+  fi
   if grep -q "OpenMP devices: 0" neg_$1_host/out.txt ; then return 0 ; fi
   if test -n "$5" && grep -q "$5" neg_$1_host/out.txt ; then return 0 ; fi
   if (cd neg_$1_device && mpirun -n 1 ../../test_diag_on_device > out.txt 2>&1) ; then return 1 ; fi
