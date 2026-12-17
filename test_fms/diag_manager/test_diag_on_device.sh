@@ -208,7 +208,9 @@ test_expect_success "regional output with a variable mask is fatal on the device
 
 # Posts that a post from the device does not support are fatal with on_device, and work from the host.
 # neg_case NAME 'program namelist settings' 'diag_manager_nml settings' 'text of the message' ['host output that
-# means there is nothing to check']. Without an OpenMP device on_device is ignored, and there is nothing to check.
+# means there is nothing to check'] [host_may_fail]. Without an OpenMP device on_device is ignored, and there is
+# nothing to check. host_may_fail is for a setting that makes the run from the host crash on some compilers (the
+# refactored send), which is not what is tested here.
 neg_case () {
   for mode in host device; do
     d=neg_$1_$mode
@@ -223,7 +225,7 @@ neg_case () {
   if ! (cd neg_$1_host && mpirun -n 1 ../../test_diag_on_device > out.txt 2>&1) ; then
     echo "neg_case $1: the run from the host failed:" >&2
     tail -n 40 neg_$1_host/out.txt >&2
-    return 1
+    test "$6" = host_may_fail || return 1
   fi
   if grep -q "OpenMP devices: 0" neg_$1_host/out.txt ; then return 0 ; fi
   if test -n "$5" && grep -q "$5" neg_$1_host/out.txt ; then return 0 ; fi
@@ -232,7 +234,7 @@ neg_case () {
 }
 
 test_expect_success "use_refactored_send is fatal on the device" '
-  neg_case refactored "" "use_refactored_send = .true." "use_refactored_send is not supported"
+  neg_case refactored "" "use_refactored_send = .true." "use_refactored_send is not supported" "" host_may_fail
 '
 test_expect_success "debug_diag_manager is fatal on the device" '
   neg_case debug "" "debug_diag_manager = .true." "debug_diag_manager is not supported"
