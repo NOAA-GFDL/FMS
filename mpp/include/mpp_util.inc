@@ -135,11 +135,11 @@
   end subroutine mpp_init_warninglog
 
   !> @brief This function returns unit number for the warning log
-  !! if on the root pe, otherwise returns the etc_unit value (usually /dev/null)
+  !! if on the root pe that opened it during mpp_init, otherwise returns the etc_unit value (usually /dev/null)
   function warnlog()
     integer :: warnlog
     if(.not. module_is_initialized) call mpp_error(FATAL, "mpp_mod: warnlog cannot be called before mpp_init")
-    if(root_pe .eq. pe) then
+    if(root_pe .eq. pe .and. warn_unit /= -1) then
       warnlog = warn_unit
     else
       warnlog = etc_unit
