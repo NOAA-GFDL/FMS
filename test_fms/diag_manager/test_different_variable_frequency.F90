@@ -21,7 +21,7 @@ program test_different_variable_frequency
     use fms_mod, only: fms_init, fms_end, string
     use diag_manager_mod, only: diag_manager_init, diag_axis_init, register_diag_field, send_data, &
                               diag_send_complete, diag_manager_set_time_end, diag_manager_end, &
-                              register_static_field                      
+                              register_static_field
     use mpp_mod, only: mpp_error, mpp_pe, mpp_root_pe, FATAL, input_nml_file
     use time_manager_mod, only: time_type, set_calendar_type, JULIAN, set_time, set_date, operator(+), date_to_string
     use fms2_io_mod
@@ -85,7 +85,7 @@ program test_different_variable_frequency
     call diag_manager_set_time_end(set_date(2,1,1,12,0,0))
     var1_data = -0.0
     used = send_data(id_var3, var1_data, Time)
- 
+
     do i = 1, ntimes
         Time = Time + Time_step
         print *, "Current time step: ", date_to_string(Time)
@@ -115,7 +115,7 @@ program test_different_variable_frequency
         real :: answer
         integer :: file_name_int
 
-        nfiles = 12 
+        nfiles = 12
         do i = 1, nfiles
             file_name_int = i
             if (test_case == 2) file_name_int = i - 1

@@ -72,8 +72,8 @@ _EOF
 rm -f *.nc
 my_test_count=2
 cat <<_EOF > input.nml
-&diag_manager_nml 
- use_modern_diag=.true. 
+&diag_manager_nml
+ use_modern_diag=.true.
 /
 
 &test_different_variable_frequency_nml
