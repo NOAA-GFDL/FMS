@@ -1,3 +1,22 @@
+!***********************************************************************
+!*                             Apache License 2.0
+!*
+!* This file is part of the GFDL Flexible Modeling System (FMS).
+!*
+!* Licensed under the Apache License, Version 2.0 (the "License");
+!* you may not use this file except in compliance with the License.
+!* You may obtain a copy of the License at
+!*
+!*     http://www.apache.org/licenses/LICENSE-2.0
+!*
+!* FMS is distributed in the hope that it will be useful, but WITHOUT
+!* WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied;
+!* without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+!* PARTICULAR PURPOSE. See the License for the specific language
+!* governing permissions and limitations under the License.
+!***********************************************************************
+
+!< Program to test files with variables that send data at different frequencies
 program test_different_variable_frequency
     use fms_mod, only: fms_init, fms_end, string
     use diag_manager_mod, only: diag_manager_init, diag_axis_init, register_diag_field, send_data, &
@@ -57,7 +76,7 @@ program test_different_variable_frequency
         Time = Time + Time_step
         print *, "Current time step: ", date_to_string(Time)
         print *, "-> Calling send_data for variable ua"
-    
+
         var1_data = real(i)
         used = send_data(id_var1, var1_data, Time)
 
