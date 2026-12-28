@@ -2028,6 +2028,8 @@ subroutine set_using_averages(this)
   using_averages = .False.
   do i = 1, size(this%yaml_ids)
     yaml_id = this%yaml_ids(i)
+    if (yaml_id == DIAG_NOT_REGISTERED) cycle
+
     field_yaml => diag_yaml%get_diag_field_from_id(yaml_id)
 
     if (field_yaml%get_var_reduction() .ne. time_none) then
