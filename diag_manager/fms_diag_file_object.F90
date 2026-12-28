@@ -1432,9 +1432,10 @@ subroutine write_field_data(this, field_obj, buffer_obj, unlim_dim_was_increased
   !< Increase the unlim dimension index for the output buffer and update the output buffer for the file
   !! if haven't already
   call buffer_obj%increase_unlim_dim()
-  if (buffer_obj%get_unlim_dim() > diag_file%unlim_dimension_level) then
-    diag_file%unlim_dimension_level = buffer_obj%get_unlim_dim()
-    unlim_dim_was_increased = .true.
+  if (buffer_obj%get_unlim_dim() > diag_file%unlim_dimension_level .and. &
+    .not. field_obj%is_static()) then
+      diag_file%unlim_dimension_level = buffer_obj%get_unlim_dim()
+      unlim_dim_was_increased = .true.
   endif
 
   !TODO This may be offloaded in the future
