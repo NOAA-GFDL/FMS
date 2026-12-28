@@ -41,7 +41,7 @@ diag_files:
   varlist:
   - module: ocn_mod
     var_name: var0
-    reduction: none
+    reduction: average
     kind: r4
 _EOF
 

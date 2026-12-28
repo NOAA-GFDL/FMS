@@ -35,7 +35,7 @@ check_PROGRAMS = test_diag_manager test_diag_manager_time \
  check_var_masks test_multiple_send_data test_diag_out_yaml test_output_every_freq \
  test_dm_weights test_prepend_date test_ens_runs test_diag_multi_file test_diag_attribute_add \
  check_new_file_freq test_zbounds_limits test_multiple_zbounds test_diag_generalized_indices check_diag_generalized_indices \
- test_wildcard_filename
+ test_wildcard_filename test_different_variable_frequency
 
 # This is the source code for the test.
 test_output_every_freq_SOURCES = test_output_every_freq.F90
@@ -75,6 +75,7 @@ test_multiple_zbounds_SOURCES = test_multiple_zbounds.F90
 test_diag_generalized_indices_SOURCES = testing_utils.F90 test_diag_generalized_indices.F90
 check_diag_generalized_indices_SOURCES = testing_utils.F90 check_diag_generalized_indices.F90
 test_wildcard_filename_SOURCES = test_wildcard_filename.F90
+test_different_variable_frequency_SOURCES = test_different_variable_frequency.F90
 
 TEST_EXTENSIONS = .sh
 SH_LOG_DRIVER = env AM_TAP_AWK='$(AWK)' $(SHELL) \
@@ -86,7 +87,7 @@ TESTS = test_diag_manager2.sh test_time_none.sh test_time_min.sh test_time_max.s
         test_subregional.sh test_var_masks.sh test_multiple_send_data.sh test_output_every_freq.sh \
         test_dm_weights.sh test_flush_nc_file.sh test_prepend_date.sh test_ens_runs.sh test_diag_multi_file.sh \
         test_diag_attribute_add.sh test_time_none_netcdf4.sh test_zbounds_limits.sh test_multiple_zbounds.sh \
-        test_wildcard_filename.sh
+        test_wildcard_filename.sh test_different_variable_frequency.sh
 
 testing_utils.mod: testing_utils.$(OBJEXT)
 
@@ -96,7 +97,8 @@ EXTRA_DIST = test_diag_manager2.sh check_crashes.sh test_time_none.sh test_time_
              test_cell_measures.sh test_subregional.sh test_var_masks.sh test_multiple_send_data.sh \
              test_flush_nc_file.sh test_dm_weights.sh test_output_every_freq.sh test_prepend_date.sh \
              test_ens_runs.sh test_diag_multi_file.sh test_diag_attribute_add.sh test_time_none_netcdf4.sh \
-             test_zbounds_limits.sh test_multiple_zbounds.sh test_wildcard_filename.sh
+             test_zbounds_limits.sh test_multiple_zbounds.sh test_wildcard_filename.sh \
+             test_different_variable_frequency.sh
 
 if USING_YAML
   parser_skip=""

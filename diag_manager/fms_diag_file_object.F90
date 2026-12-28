@@ -103,6 +103,7 @@ type :: fmsDiagFile_type
   logical :: data_has_been_written !< .True. if data has been written for the current unlimited dimension level
   logical :: is_static !< .True. if the frequency is -1
   integer :: nz_subaxis !< The number of Z axis currently added to the file
+  logical :: using_averages !< True if not using instantaneous reductions
 
  contains
   procedure, public :: add_field_and_yaml_id
@@ -165,6 +166,8 @@ type :: fmsDiagFile_type
  procedure, public :: get_number_of_buffers
  procedure, public :: has_send_data_been_called
  procedure, public :: check_buffer_times
+ procedure, public :: set_using_averages
+ procedure, public :: get_using_averages
 end type fmsDiagFile_type
 
 type, extends (fmsDiagFile_type) :: subRegionalFile_type
@@ -453,11 +456,18 @@ function get_filename_time(this) &
   result(res)
     class(fmsDiagFile_type), intent(in) :: this !< The file object
     type(time_type) :: res
-    type(time_type) :: file_end_time
+
+    type(time_type) :: file_end_time !< The time to use if using the end time
+    integer         :: filename_time !< The time to use when setting the filename
+    logical         :: using_averages !< .True. if using instantaneous fields
 
     file_end_time = this%next_close
     if (this%next_close > this%no_more_data) file_end_time = this%no_more_data
-    select case (this%diag_yaml_file%get_filename_time())
+
+    filename_time = this%diag_yaml_file%get_filename_time()
+    using_averages = this%get_using_averages()
+    if (.not. using_averages) filename_time = end_time
+    select case (filename_time)
     case (begin_time)
       res = this%last_output
     case (middle_time)
@@ -465,6 +475,7 @@ function get_filename_time(this) &
     case (end_time)
       res = file_end_time
     end select
+
 end function get_filename_time
 
 !> \brief Logical function to determine if the variable field_ids has been allocated or associated
@@ -1206,6 +1217,7 @@ subroutine open_diag_file(this, time_step, file_is_opened)
 
   !< Figure out what to name of the file
   diag_file_name = diag_file%get_file_fname()
+  call diag_file%set_using_averages()
 
   !< If using the new_file_freq figure out what the name is based on the current time
   if (diag_file%has_file_new_file_freq()) then
@@ -1420,9 +1432,10 @@ subroutine write_field_data(this, field_obj, buffer_obj, unlim_dim_was_increased
   !< Increase the unlim dimension index for the output buffer and update the output buffer for the file
   !! if haven't already
   call buffer_obj%increase_unlim_dim()
-  if (buffer_obj%get_unlim_dim() > diag_file%unlim_dimension_level) then
-    diag_file%unlim_dimension_level = buffer_obj%get_unlim_dim()
-    unlim_dim_was_increased = .true.
+  if (buffer_obj%get_unlim_dim() > diag_file%unlim_dimension_level .and. &
+    .not. field_obj%is_static()) then
+      diag_file%unlim_dimension_level = buffer_obj%get_unlim_dim()
+      unlim_dim_was_increased = .true.
   endif
 
   !TODO This may be offloaded in the future
@@ -1993,6 +2006,40 @@ pure function get_number_of_buffers(this)
   integer :: get_number_of_buffers !< returned number of buffers
   get_number_of_buffers = this%number_of_buffers
 end function get_number_of_buffers
+
+!> Gets the stored using_averages variable from the file object
+function get_using_averages(this) &
+  result(using_averages)
+  class(fmsDiagFile_type), intent(in) :: this !< file object
+
+  logical :: using_averages !< True if using instantaneous
+  using_averages = this%using_averages
+end function get_using_averages
+
+!> Sets the using_variable in the file object
+subroutine set_using_averages(this)
+  class(fmsDiagFile_type),        intent(inout)        :: this              !< file object
+
+  integer :: i !< For do loops
+  integer :: yaml_id !< id for the field yaml of the field
+  type(diagYamlFilesVar_type), pointer :: field_yaml  !< pointer to the yaml entry
+  logical :: using_averages !< True if using instantaneous fields
+
+  using_averages = .False.
+  do i = 1, size(this%yaml_ids)
+    yaml_id = this%yaml_ids(i)
+    if (yaml_id == DIAG_NOT_REGISTERED) cycle
+
+    field_yaml => diag_yaml%get_diag_field_from_id(yaml_id)
+
+    if (field_yaml%get_var_reduction() .ne. time_none) then
+      using_averages = .True.
+      exit
+    endif
+  enddo
+
+  this%using_averages = using_averages
+end subroutine set_using_averages
 
 !> Check to ensure that send_data was called at the time step for every output buffer in the file
 !! This is only needed when you are output data at every time step

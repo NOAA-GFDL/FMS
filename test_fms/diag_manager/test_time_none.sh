@@ -315,7 +315,7 @@ diag_files:
   - module: ocn_mod
     var_name: var0
     output_name: var0_none
-    reduction: none
+    reduction: average
     kind: r4
 _EOF
 my_test_count=`expr $my_test_count + 1`
